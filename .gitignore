@@ -1,0 +1,25 @@
+# Virtual environments
+.venv/
+.venv-a2m/
+venv/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Generated outputs, local audio & external test corpora
+out/
+rcp/
+tests/refs_corpus2/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.rcm98.json
+rcm98_ai_prompt.txt
+rcm98_ai_result.json
+*.sock
+.env

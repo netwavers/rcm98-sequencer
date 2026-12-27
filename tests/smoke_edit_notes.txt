@@ -1,0 +1,25 @@
+ RCM98  STAIRWAY TO HEAVEN  LED ZEPPELIN by Masam      TB:48 TEMPO:70 KEY:C 4/4
+ OUT: null (no sound)   STOPPED TICK:0/32160   MEAS:167
+ TRK 8 [Vocal 2] CH:8 KEY+:0  MEAS  18/167
+  C5|██████████████████
+  B4|                  █████████     ████████████████████████████       ██████
+  A4|                           ████                              ██████
+
+
+
+
+
+
+    +|-----------------|------------------|-----------------|------------------
+  NO. NOTE            ST    GT  VEL  INFO
+    1 C5              48    48   90  POS:0
+    2 B4              24    24   84  POS:48
+    3 A4              12    10   78  POS:72
+    4 B4              12    13   90  POS:84
+    5 B4              48    49   90  POS:96
+    6 B4              16    14   90  POS:144
+    7 A4              16    14   74  POS:160
+    8 B4              16    14   85  POS:176
+
+ MIDI backend unavailable: MidiInAlsa::initialize: error creating ALSA sequence
+ F1:PLAY F2/M/P:POINT F3:RESUME F4:PAUSE F5:STOP N:NOTE ^N/^B:MEAS Tab:TRK Esc:B
