@@ -18,7 +18,13 @@ import time
 
 import mido
 
-from . import audio_engine as audio_engine_mod, model, mt32gm
+from . import (
+    audio_engine as audio_engine_mod,
+    mixer as mixer_mod,
+    model,
+    mt32gm,
+    synth_plugin as synth_plugin_mod,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -124,11 +130,11 @@ def start_fluidsynth(soundfont, gain=0.6):
         return None, None, "fluidsynth not detected (not installed)"
     if not soundfont or not os.path.exists(soundfont):
         return None, None, f"SoundFont not found: {soundfont}"
-    cmd = [exe, "-a", "alsa", "-m", "alsa_seq", "-g", str(gain),
-           "-s", "-i", soundfont]
+    cmd = [exe, "-a", "alsa", "-m", "alsa_seq", "-g", str(gain), soundfont]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, text=True)
     except OSError as exc:
         return None, None, f"Failed to start fluidsynth: {exc}"
     # Wait for the sequencer port to appear.
@@ -152,9 +158,12 @@ def start_fluidsynth(soundfont, gain=0.6):
 class Player:
     """Threaded scheduler over an Expanded song."""
 
-    def __init__(self, song, backend, gm_translate=False, audio_engine=None):
+    def __init__(self, song, backend, gm_translate=False, audio_engine=None, synth_manager=None):
         self.song = song
         self.backend = backend
+        self.synth_manager = (
+            synth_manager if synth_manager is not None else synth_plugin_mod.SynthManager()
+        )
         self.audio_engine = (
             audio_engine
             if audio_engine is not None
@@ -162,6 +171,16 @@ class Player:
                 song, null_output=isinstance(backend, NullBackend)
             )
         )
+        if hasattr(backend, "latency_ms"):
+            self.audio_engine.set_plugin_latency_ms(float(backend.latency_ms))
+        elif self.synth_manager.active_plugin_id != "null":
+            self.audio_engine.set_plugin_latency_ms(
+                float(self.synth_manager.active_capabilities.latency_ms)
+            )
+        if hasattr(backend, "send_events_and_render"):
+            self.audio_engine.attach_midi_backend(backend)
+        else:
+            self.audio_engine.attach_midi_backend(None)
         # Approximate playback of MT-32 / GS songs on GM synths
         # (see mt32gm).  The translation applied depends on the song
         # kind: MT-32 songs get the program map + pan inversion, GS
@@ -190,7 +209,10 @@ class Player:
         self._play_start_tick = 0.0
         self._sounding = set()       # (ch, note)
         self._sounding_by_track = {}  # {track_idx: set((ch, note))}
+        self._track_cc7 = {}         # {track_idx: last CC7 value} for estimated meters
         self._in_setup = False       # guard against recursive reset re-send
+        self._using_midi_return = False
+        self._time_shift = 0
 
     # -- tempo helpers ------------------------------------------------------
     def tick_to_seconds(self, tick):
@@ -246,8 +268,111 @@ class Player:
             return max(self.expanded.total_ticks, self._play_end_tick)
         return self.expanded.total_ticks
 
+    def has_audio_return(self) -> bool:
+        return hasattr(self.backend, "send_events_and_render")
+
+    def _ensure_return_channels(self, needed: int) -> None:
+        if not self.has_audio_return():
+            return
+        cur = int(getattr(self.backend, "return_channels", 0))
+        if cur >= needed:
+            return
+        old = self.backend
+        try:
+            new_b = synth_plugin_mod.AudioReturnSynthBackend(
+                old.plugin,
+                old.preset,
+                config=old.config,
+                sample_rate=old.sample_rate,
+                block_size=old.block_size,
+                channels=needed,
+                gain=old.gain,
+            )
+            self.backend = new_b
+            self.audio_engine.attach_midi_backend(new_b)
+            old.close()
+        except Exception:
+            pass
+
+    def _loop_frame_bounds(self, exp, time_shift: int):
+        bounds = self._loop_tick_bounds(exp)
+        if bounds is None:
+            return None
+        sr = self.audio_engine.sample_rate
+        shift_sec = self.tick_to_seconds(time_shift)
+        a_sec = max(0.0, self.tick_to_seconds(bounds[0]) - shift_sec)
+        b_sec = max(a_sec + 0.01, self.tick_to_seconds(bounds[1]) - shift_sec)
+        return (int(round(a_sec * sr)), int(round(b_sec * sr)))
+
+    def _start_audio_return(self, from_tick: int) -> bool:
+        exp = self._play_expanded
+        skip_setup = bool(self.gm_translate and exp.start_time > 0)
+        time_shift = exp.start_time if skip_setup else 0
+        self._time_shift = time_shift
+        if self.gm_translate and from_tick < exp.start_time:
+            from_tick = exp.start_time
+
+        needed = len(self.song.tracks) + 1
+        self._ensure_return_channels(needed)
+
+        timeline = mixer_mod.compile_midi_timeline(
+            self.song,
+            exp,
+            sample_rate=self.audio_engine.sample_rate,
+            gm_translate=self.gm_translate,
+            program_overrides=dict(self.program_overrides),
+            bend_override=self.bend_override,
+            tail_sec=2.0 if not self.song.audio_tracks else 0.5,
+            metronome=self.metronome,
+        )
+        self._play_end_tick = self._effective_end_tick(exp, time_shift=time_shift)
+        shift_sec = self.tick_to_seconds(time_shift)
+        end_sec = max(0.0, self.tick_to_seconds(self._play_end_tick) - shift_sec)
+        end_frame = max(timeline.total_frames, int(round(end_sec * self.audio_engine.sample_rate)))
+
+        try:
+            self.backend.reset()
+            self.backend.configure_channels(timeline.drum_map)
+        except Exception:
+            return False
+
+        def _on_finished():
+            self._state = "stopped"
+            self._pos_tick = 0.0
+            self._using_midi_return = False
+            self.audio_engine.stop()
+
+        def _on_loop(loop_start_frame: int):
+            loop_sec = loop_start_frame / float(max(1, self.audio_engine.sample_rate))
+            self._play_start_tick = float(self.seconds_to_tick(shift_sec + loop_sec))
+            self._play_start_wall = time.monotonic()
+
+        self.audio_engine.attach_midi_backend(self.backend)
+        self.audio_engine.set_midi_timeline(
+            timeline,
+            end_frame=end_frame,
+            loop_bounds_frames=self._loop_frame_bounds(exp, time_shift),
+            on_finished=_on_finished,
+            on_loop=_on_loop,
+        )
+        self._using_midi_return = True
+        self._state = "playing"
+        self._pos_tick = float(from_tick)
+        self._play_start_tick = float(from_tick)
+        self._play_start_wall = time.monotonic()
+        audio_sec = max(0.0, self.tick_to_seconds(from_tick) - shift_sec)
+        self.audio_engine.start(audio_sec, expanded=exp, time_shift=time_shift)
+        # Re-anchor wall clock after start latency.
+        self._play_start_wall = time.monotonic()
+        return True
+
     def current_tick(self):
         if self._state == "playing":
+            if self._using_midi_return and not self.audio_engine.null_output:
+                shift_sec = self.tick_to_seconds(self._time_shift)
+                sec = shift_sec + self.audio_engine.current_sec()
+                cap = max(self._play_expanded.total_ticks, self._play_end_tick)
+                return min(self.seconds_to_tick(sec), cap)
             elapsed = time.monotonic() - self._play_start_wall
             base_sec = self.tick_to_seconds(self._play_start_tick)
             cap = max(self._play_expanded.total_ticks, self._play_end_tick)
@@ -260,6 +385,9 @@ class Player:
         from_tick = max(0, int(from_tick))
         self._stop_flag.clear()
         self._pause_flag.clear()
+        if self.has_audio_return() and self._start_audio_return(from_tick):
+            return
+        self._using_midi_return = False
         self._state = "playing"
         self._pos_tick = float(from_tick)
         self._play_start_tick = float(from_tick)
@@ -273,6 +401,7 @@ class Player:
             return
         self._pos_tick = self.current_tick()
         self._pause_flag.set()
+        self._using_midi_return = False
         self.audio_engine.stop()
         self._all_notes_off()
         self._state = "paused"
@@ -282,6 +411,9 @@ class Player:
             return
         from_tick = int(self._pos_tick)
         self._pause_flag.clear()
+        if self.has_audio_return() and self._start_audio_return(from_tick):
+            return
+        self._using_midi_return = False
         self._state = "playing"
         self._play_start_tick = float(from_tick)
         self._play_start_wall = time.monotonic()
@@ -292,11 +424,14 @@ class Player:
     def stop(self):
         self._stop_flag.set()
         self._pause_flag.clear()
+        self._using_midi_return = False
         self.audio_engine.stop()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.0)
         self._thread = None
         self._all_notes_off()
+        self.audio_engine.mixer.reset_meters()
+        self._track_cc7.clear()
         self._state = "stopped"
         self._pos_tick = 0.0
         self._stop_flag.clear()
@@ -341,6 +476,12 @@ class Player:
         val = max(1, min(24, int(semis)))
         self.bend_override = val
         if self._state in ("playing", "paused"):
+            if self.has_audio_return():
+                for ti, t in enumerate(self.song.tracks):
+                    if t.ch_no != mt32gm.DRUM_CHANNEL:
+                        for ev in mt32gm.bend_sensitivity_events(0, val):
+                            self.backend.enqueue_live_event(ti, bytes([0xB0, ev[2] & 0x7F, ev[3] & 0x7F]))
+                return
             for ch in range(16):
                 if ch == mt32gm.DRUM_CHANNEL:
                     continue
@@ -380,9 +521,14 @@ class Player:
         """Set 0-based inclusive measure loop range, or None to disable."""
         if start_meas is None or end_meas is None:
             self.loop_range = None
+            self.audio_engine.set_loop_bounds_frames(None)
             return
         a, b = sorted((max(0, int(start_meas)), max(0, int(end_meas))))
         self.loop_range = (a, b)
+        if self._using_midi_return:
+            self.audio_engine.set_loop_bounds_frames(
+                self._loop_frame_bounds(self._play_expanded, self._time_shift)
+            )
 
     def switch_output(self, port_name):
         """Switch MIDI output backend to `port_name` (or 'null')."""
@@ -393,11 +539,95 @@ class Player:
             pass
         if not port_name or port_name == "null":
             self.backend = NullBackend("selected null")
+            self.audio_engine.attach_midi_backend(None)
+            self.audio_engine.set_null_output(True)
+            self.audio_engine.set_plugin_latency_ms(0.0)
+            if "null" in self.synth_manager.registry:
+                self.synth_manager.set_active_metadata(
+                    self.synth_manager.registry["null"], None, {},
+                    soundfont=None, label_override="null (no sound)", short_override="null",
+                )
             return "Output: null (no sound)"
         backend, info = open_output(port_name)
         self.backend = backend
-        self.audio_engine.set_null_output(isinstance(backend, NullBackend))
+        self.audio_engine.attach_midi_backend(None)
+        is_null = isinstance(backend, NullBackend)
+        self.audio_engine.set_null_output(is_null)
+        self.audio_engine.set_plugin_latency_ms(0.0 if is_null else 5.0)
+        key = "null" if is_null else "midi_port"
+        if key in self.synth_manager.registry:
+            self.synth_manager.set_active_metadata(
+                self.synth_manager.registry[key], None,
+                {} if is_null else {"port": port_name},
+                label_override=backend.name,
+                short_override=("null" if is_null else str(port_name)[:12]),
+            )
         return info
+
+    def switch_synth(
+        self,
+        plugin_id: str,
+        preset_id: str | None = None,
+        config: dict | None = None,
+        *,
+        gain: float = 0.6,
+        null_mode: bool = False,
+        save_to_song: bool = True,
+    ) -> dict:
+        """Switch active synth plugin/preset, updating latency, GM map, and warnings."""
+        self.stop()
+        # Validate target plugin/preset before closing the current backend.
+        self.synth_manager.resolve_selection(
+            None, plugin_id=plugin_id, preset_id=preset_id, config=config
+        )
+        old_backend = self.backend
+        self.backend = NullBackend("switching")
+        self.audio_engine.attach_midi_backend(None)
+        try:
+            old_backend.close()
+        except Exception:
+            pass
+        new_backend, info = self.synth_manager.start_realtime(
+            plugin_id, preset_id, config, gain=gain, null_mode=null_mode
+        )
+        self.backend = new_backend
+        if hasattr(new_backend, "send_events_and_render"):
+            self.audio_engine.attach_midi_backend(new_backend)
+        else:
+            self.audio_engine.attach_midi_backend(None)
+        caps = self.synth_manager.active_capabilities
+        self.audio_engine.set_null_output(isinstance(new_backend, NullBackend))
+        self.audio_engine.set_plugin_latency_ms(float(caps.latency_ms))
+        if plugin_id != "null":
+            self.gm_translate = synth_plugin_mod.recommended_gm_translate(self.song, caps)
+        if save_to_song:
+            synth_plugin_mod.set_song_synth(
+                self.song,
+                self.synth_manager.active_plugin_id,
+                self.synth_manager.active_preset_id,
+                config if config else None,
+            )
+        warnings = synth_plugin_mod.check_song_compatibility(
+            self.song, caps, self.synth_manager.active_label
+        )
+        return {
+            "message": info.get("message", ""),
+            "synth": self.synth_manager.active_dict(self.song),
+            "warnings": warnings,
+            "gm_translate": bool(self.gm_translate),
+        }
+
+    def close(self):
+        """Stop playback and cleanly shut down backend subprocess and audio engine."""
+        self.stop()
+        try:
+            self.backend.close()
+        except Exception:
+            pass
+        try:
+            self.audio_engine.close()
+        except Exception:
+            pass
 
     def _track_audible(self, tidx):
         if tidx is None or tidx < 0 or tidx >= len(self.song.tracks):
@@ -409,6 +639,9 @@ class Player:
 
         Sends note_off for sounding notes belonging to newly-silenced tracks.
         """
+        if self._using_midi_return:
+            self.audio_engine.sync_mute_solo_midi()
+            return
         with self._lock:
             for tidx, notes in list(self._sounding_by_track.items()):
                 if not self._track_audible(tidx):
@@ -429,18 +662,38 @@ class Player:
             return
         self.program_overrides[ch] = prog & 0x7F
         if self._state in ("playing", "paused"):
+            if self.has_audio_return():
+                for ti, t in enumerate(self.song.tracks):
+                    if t.ch_no == ch:
+                        self.backend.enqueue_live_event(ti, bytes([0xC0, prog & 0x7F]))
+                return
             try:
                 self.backend.send(mido.Message("program_change", channel=ch,
                                                program=prog & 0x7F))
             except Exception:
                 pass
 
-    def play_note(self, ch, note, vel=100, dur=0.35):
-        """Single-note audition (edit screen 'N' key)."""
+    def play_note(self, ch, note, vel=100, dur=0.35, track_idx=None, program=None):
+        """Single-note audition (edit screen 'N' key / instrument picker)."""
+        if self.has_audio_return():
+            vch = track_idx if (track_idx is not None and 0 <= track_idx < len(self.song.tracks)) else max(0, ch)
+            is_d = (ch == mt32gm.DRUM_CHANNEL)
+            self.audio_engine.audition_midi_note(
+                vch, note, vel, dur, is_drum=is_d, program=program
+            )
+            return
+
         def _job():
-            self._send_event(("note_on", ch, note, vel))
+            if program is not None:
+                try:
+                    self.backend.send(mido.Message(
+                        "program_change", channel=ch, program=int(program) & 0x7F
+                    ))
+                except Exception:
+                    pass
+            self._send_event(("note_on", ch, note, vel), tidx=track_idx)
             time.sleep(dur)
-            self._send_event(("note_off", ch, note))
+            self._send_event(("note_off", ch, note), tidx=track_idx)
         threading.Thread(target=_job, daemon=True).start()
 
     # -- internals ------------------------------------------------------------
@@ -467,6 +720,9 @@ class Player:
                 self._sounding.add((ch, note))
                 if tidx is not None:
                     self._sounding_by_track.setdefault(tidx, set()).add((ch, note))
+                    self.audio_engine.update_estimated_midi_meter(
+                        tidx, vel, self._track_cc7.get(tidx)
+                    )
             elif kind == "note_off":
                 _k, ch, note = event
                 self.backend.send(mido.Message("note_off", channel=ch,
@@ -481,6 +737,8 @@ class Player:
                 elif (self.gm_translate and self.song_kind == "gs"
                         and ctrl in (0, 32)):
                     return  # GS bank select: fall back to the capital tone
+                if tidx is not None and ctrl == 7:
+                    self._track_cc7[tidx] = val & 0x7F
                 self.backend.send(mido.Message("control_change", channel=ch,
                                                control=ctrl, value=val))
             elif kind == "program":
@@ -508,27 +766,26 @@ class Player:
                 if self.gm_translate and mt32gm.is_mt32_sysex(sx):
                     return  # MT-32 timbre data is meaningless to a GM synth
                 # Translate in-track GS Part BEND Pitch Control (40 2x 10)
-                # into standard RPN pitch-bend sensitivity for GM synths.
-                if self.gm_translate or self.bend_override is not None:
-                    gs_bend = mt32gm.parse_gs_bend_sysex(sx)
-                    if gs_bend is not None:
-                        bch, bsemis = gs_bend
-                        if bch != mt32gm.DRUM_CHANNEL:
-                            val = (self.bend_override
-                                   if self.bend_override is not None
-                                   else bsemis)
-                            for rev in mt32gm.bend_sensitivity_events(bch, val):
-                                self._send_event(rev)
-                        if self.gm_translate:
-                            return
+                # into standard RPN pitch-bend sensitivity for GM/GS synths
+                # (FluidSynth ignores Roland GS Part Bend SysEx even in GS mode).
+                gs_bend = mt32gm.parse_gs_bend_sysex(sx)
+                if gs_bend is not None:
+                    bch, bsemis = gs_bend
+                    if bch != mt32gm.DRUM_CHANNEL:
+                        val = (self.bend_override
+                               if self.bend_override is not None
+                               else bsemis)
+                        for rev in mt32gm.bend_sensitivity_events(bch, val):
+                            self._send_event(rev)
+                    if self.gm_translate:
+                        return
                 if (self.gm_translate and self.song_kind == "gs"
                         and mt32gm.is_gs_sysex(sx)):
                     return  # GS setup data is meaningless to a GM synth
                 self.backend.send_sysex(sx)
                 # In-track GM/GS/XG Reset wipes FluidSynth's bend range back
                 # to +/-2; immediately restate our effective bend ranges.
-                if ((self.gm_translate or self.bend_override is not None)
-                        and mt32gm.is_synth_reset_sysex(sx)
+                if (mt32gm.is_synth_reset_sysex(sx)
                         and not self._in_setup):
                     self._send_init_bends(self._play_expanded)
         except Exception:
@@ -574,6 +831,69 @@ class Player:
             idx += 1
         return out
 
+    def _send_ctrl_part_setup(self):
+        """Materialize GSD/CM6 per-part patch parameters as MIDI events.
+
+        Used when GM translation is active or FluidSynth is the active
+        plugin (FluidSynth ignores bulk .GSD/.CM6 SysEx dumps).  Hardware
+        MIDI ports with gm_translate=False receive raw control-file SysEx
+        untouched.
+        """
+        is_fluidsynth = (self.synth_manager.active_plugin_id == "fluidsynth")
+        if not (self.gm_translate or is_fluidsynth):
+            return
+        gsd_params = getattr(self.song, "gsd_part_params", None) or {}
+        gsd_tones = getattr(self.song, "gsd_part_tones", None) or {}
+        cm6_params = getattr(self.song, "cm6_part_params", None) or {}
+        if self.song_kind != "mt32" and (gsd_params or gsd_tones):
+            for ch in sorted(set(gsd_params) | set(gsd_tones)):
+                is_d = (ch == mt32gm.DRUM_CHANNEL)
+                if ch in gsd_params:
+                    p = gsd_params[ch]
+                    if not self.gm_translate and not is_d:
+                        self._send_event(("control", ch, 0, int(p["bank_msb"]) & 0x7F))
+                        self._send_event(("control", ch, 32, 0))
+                    prog = int(p["program"]) & 0x7F
+                    if ch in self.program_overrides:
+                        prog = int(self.program_overrides[ch]) & 0x7F
+                    if not is_d or prog > 0 or ch in self.program_overrides:
+                        self._send_event(("program", ch, prog))
+                    self._send_event(("control", ch, 7, int(p["volume"]) & 0x7F))
+                    self._send_event(("control", ch, 10, int(p["pan"]) & 0x7F))
+                    self._send_event(("control", ch, 91, int(p["reverb"]) & 0x7F))
+                    self._send_event(("control", ch, 93, int(p["chorus"]) & 0x7F))
+                elif ch in gsd_tones:
+                    prog = int(gsd_tones[ch]) & 0x7F
+                    if ch in self.program_overrides:
+                        prog = int(self.program_overrides[ch]) & 0x7F
+                    if not is_d or prog > 0 or ch in self.program_overrides:
+                        self._send_event(("program", ch, prog))
+        elif self.gm_translate and self.song_kind == "mt32" and cm6_params:
+            for ch in sorted(cm6_params):
+                p = cm6_params[ch]
+                try:
+                    if ch != mt32gm.DRUM_CHANNEL and p.get("program") is not None:
+                        prog = mt32gm.map_program(ch, int(p["program"]))
+                        if ch in self.program_overrides:
+                            prog = int(self.program_overrides[ch]) & 0x7F
+                        self.backend.send(mido.Message(
+                            "program_change", channel=ch, program=prog & 0x7F))
+                    elif ch in self.program_overrides:
+                        self.backend.send(mido.Message(
+                            "program_change", channel=ch,
+                            program=int(self.program_overrides[ch]) & 0x7F))
+                    cc7 = max(0, min(127, round(int(p["level"]) * 127 / 100)))
+                    cc10 = max(0, min(127, round((14 - int(p["pan"])) * 127 / 14)))
+                    self.backend.send(mido.Message(
+                        "control_change", channel=ch, control=7, value=cc7))
+                    self.backend.send(mido.Message(
+                        "control_change", channel=ch, control=10, value=cc10))
+                    self.backend.send(mido.Message(
+                        "control_change", channel=ch, control=91,
+                        value=(64 if p.get("reverb_on") else 0)))
+                except Exception:
+                    pass
+
     def _run(self, from_tick):
         exp = self._play_expanded
         start_from_beginning = from_tick <= 0
@@ -594,15 +914,14 @@ class Player:
                     self._send_event(("sysex", mt32gm.GM_RESET))
                     time.sleep(0.05)
                     self._send_init_bends(exp)
-                    for ch in sorted(self.song.gsd_part_tones):
-                        self._send_event(("program", ch,
-                                          self.song.gsd_part_tones[ch]))
-                elif self.gm_translate or self.bend_override is not None:
-                    # Plain RCP/G36 (no control file, or missing CM6/GSD) or
-                    # explicit manual bend override: pre-send RPN bend range
-                    # so RCM98 +/-12 bends sound right on GM synths.  Any
-                    # in-track RPN still overrides per channel later.
+                else:
+                    # Plain RCP/G36 (no control file, or missing CM6/GSD),
+                    # GeneralUser GS (gm_translate=False), or explicit manual
+                    # bend override: pre-send RPN bend range so RCM98 +/-12
+                    # bends sound right.  _effective_init_bends returns {}
+                    # when no init is needed (e.g. plain SMF).
                     self._send_init_bends(exp)
+                self._send_ctrl_part_setup()
                 for tick, sx in exp.sysex_events:
                     if self._stop_flag.is_set() or self._pause_flag.is_set():
                         return
@@ -614,6 +933,10 @@ class Player:
                     self._send_event(("sysex", sx))
                     time.sleep(0.10 if len(sx) >= 6 and sx[1:5] == b"\x41\x10\x16\x12"
                                and sx[5] == 0x7F else 0.025)
+                    if mt32gm.is_synth_reset_sysex(sx):
+                        self._send_init_bends(exp)
+                        if tick == 0:
+                            self._send_ctrl_part_setup()
             finally:
                 self._in_setup = False
         if self.gm_translate and from_tick < exp.start_time:

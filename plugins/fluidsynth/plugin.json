@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "id": "fluidsynth",
+  "name": "FluidSynth",
+  "version": "1.0.0",
+  "description": "SoundFont (SF2) software synthesizer via FluidSynth subprocess.",
+  "executable": "runner.py",
+  "runtime": "python",
+  "capabilities": {
+    "realtime": true,
+    "offline": true,
+    "gm": true,
+    "gs": false,
+    "mt32": false,
+    "bank_select": true,
+    "sysex_passthrough": true,
+    "bend_range_default": 2,
+    "latency_ms": 20.0,
+    "audio_return": "per_channel"
+  },
+  "default_preset": "fluidr3",
+  "presets": [
+    {
+      "id": "fluidr3",
+      "name": "FluidR3 GM",
+      "short_name": "FluidR3",
+      "config": {
+        "soundfont_candidates": [
+          "/usr/share/sounds/sf2/FluidR3_GM.sf2",
+          "/usr/share/sounds/sf2/default-GM.sf2",
+          "/usr/share/soundfonts/FluidR3_GM.sf2"
+        ],
+        "gain": 0.6
+      },
+      "capabilities": {
+        "gm": true,
+        "gs": false,
+        "latency_ms": 20.0
+      }
+    },
+    {
+      "id": "generaluser_gs",
+      "name": "GeneralUser GS",
+      "short_name": "GenUserGS",
+      "config": {
+        "soundfont_candidates": [
+          "~/.local/share/soundfonts/GeneralUser-GS.sf2",
+          "~/.local/share/soundfonts/GeneralUser*.sf2",
+          "/usr/share/sounds/sf2/GeneralUser*.sf2"
+        ],
+        "gain": 0.6
+      },
+      "capabilities": {
+        "gm": true,
+        "gs": true,
+        "bank_select": true,
+        "sysex_passthrough": true,
+        "latency_ms": 20.0
+      }
+    },
+    {
+      "id": "timgm6mb",
+      "name": "TimGM6mb (Lite)",
+      "short_name": "TimGM6",
+      "config": {
+        "soundfont_candidates": [
+          "/usr/share/sounds/sf2/TimGM6mb.sf2"
+        ],
+        "gain": 0.6
+      },
+      "capabilities": {
+        "gm": true,
+        "gs": false,
+        "latency_ms": 15.0
+      }
+    }
+  ]
+}

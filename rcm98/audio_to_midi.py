@@ -27,7 +27,7 @@ from typing import Any
 
 import mido
 
-from . import audio_engine, format_project, format_smf, model
+from . import audio_engine, format_project, format_smf, model, theory
 
 try:
     import numpy as np  # type: ignore
@@ -551,6 +551,13 @@ def transcribe_audio_track(
     ch_no = _choose_free_channel(song, is_drums=is_drums)
     memo_str = f"{at.name[:24]} {'DRM' if is_drums else 'MID'}"
 
+    quality = theory.analyze_measures_quality(
+        measures,
+        time_base=song.time_base,
+        is_drums=is_drums,
+        reference_key=model.key_name(song.key),
+    )
+
     result = {
         "backend": backend,
         "audio_track": audio_track_idx + 1,
@@ -560,6 +567,7 @@ def transcribe_audio_track(
         "measures_count": len(measures),
         "memo": memo_str,
         "measures": measures,
+        "quality": quality,
     }
     if apply_to_song:
         apply_transcription_result(song, result)
@@ -574,6 +582,8 @@ def apply_transcription_result(song: model.Song, result: dict[str, Any]) -> None
     tr.memo = str(result["memo"]).encode("cp932", errors="replace")[:36]
     tr.measures = [list(m) for m in result["measures"]]
     model.rebuild_extracted(tr)
+    if "audio_track" in result and result["audio_track"] is not None:
+        song.a2m_links[ti] = int(result["audio_track"]) - 1
 
 
 def import_midi_tracks(

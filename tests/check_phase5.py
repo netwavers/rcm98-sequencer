@@ -32,13 +32,13 @@ PROJECT = os.path.dirname(HERE)
 def check_5a():
     song = model.new_song()
     assert len(song.tracks) == 18
-    assert song.time_base == 48 and song.tempo == 120
+    assert song.time_base == 480 and song.tempo == 120
     assert (song.beat_n, song.beat_d) == (4, 4)
     assert song.tracks[0].midi_ch == 0
     assert song.tracks[9].midi_ch == 9 and song.tracks[9].memo_text() == "Drums"
     assert song.tracks[16].midi_ch == -1
     assert all(len(t.measures) == 1 for t in song.tracks)
-    assert model.nominal_measure_ticks(song) == 192
+    assert model.nominal_measure_ticks(song) == 1920
 
     # Key signature roundtrip
     for kb in list(range(0, 16)) + list(range(16, 32)):
@@ -242,10 +242,10 @@ def check_tui_e2e(tmp):
     send(b"i")
     send(b"p")
     send(b"24\r")
-    # Insert a note (Enter -> C4, st=0, gt=48, vel=100), then set ST=48
+    # Insert a note (Enter -> C4, st=0, gt=480, vel=100), then set ST=480
     send(b"\r")
     send(b"\x1b[C")  # Right -> ST field
-    send(b"48\r")
+    send(b"480\r")
     # Duplicate note with Ctrl+D
     send(b"\x04")
     # Insert a 2nd measure (: -> i), insert a note there, then jump to meas 1

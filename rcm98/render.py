@@ -30,7 +30,15 @@ from typing import Any
 
 import mido
 
-from . import format_project, model, mt32gm, player as player_mod
+from . import (
+    audio_engine as audio_engine_mod,
+    format_project,
+    mixer as mixer_mod,
+    model,
+    mt32gm,
+    player as player_mod,
+    synth_plugin as synth_plugin_mod,
+)
 
 AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg")
 _NON_SLUG = re.compile(r"[^A-Za-z0-9_-]+")
@@ -103,6 +111,37 @@ def _clip_start_tick(song: model.Song, exp: model.Expanded, clip: model.AudioCli
     return int(exp.start_time + base + max(0, int(clip.start_tick)))
 
 
+def _meas_to_sec_render(song: model.Song, exp: model.Expanded, meas: int, time_shift: int) -> float:
+    nominal = model.nominal_measure_ticks(song)
+    offsets = exp.measure_offsets or [0]
+    m = max(0, int(meas))
+    if m < len(offsets):
+        base = offsets[m]
+    else:
+        base = offsets[-1] + (m - (len(offsets) - 1)) * nominal
+    tick = int(exp.start_time + base)
+    return _tempo_tick_to_seconds(song.time_base, exp.tempo_events, max(0, tick - time_shift))
+
+
+def _ffmpeg_gain_auto_expr(auto_regions: list[tuple[float, float | None, float, float]]) -> str:
+    parts: list[str] = []
+    for t0, t1, g, ramp in auto_regions:
+        if ramp > 1e-4:
+            if t1 is None:
+                parts.append(f"(1+({g - 1.0:.6f})*clip((t-{t0:.6f})/{ramp:.6f},0,1))")
+            else:
+                parts.append(
+                    f"(1+({g - 1.0:.6f})*min(clip((t-{t0:.6f})/{ramp:.6f},0,1),"
+                    f"clip(({t1:.6f}-t)/{ramp:.6f},0,1)))"
+                )
+        else:
+            if t1 is None:
+                parts.append(f"if(gte(t,{t0:.6f}),{g:.6f},1)")
+            else:
+                parts.append(f"if(between(t,{t0:.6f},{t1:.6f}),{g:.6f},1)")
+    return "*".join(parts)
+
+
 def _collect_audio_clip_specs(
     song: model.Song,
     exp: model.Expanded,
@@ -122,6 +161,15 @@ def _collect_audio_clip_specs(
     for ai, at in enumerate(song.audio_tracks):
         if not _audio_track_audible(song, ai, only_track_idx, only_audio_idx):
             continue
+        auto_regions: list[tuple[float, float | None, float, float]] = []
+        for r in getattr(at, "gain_automation", None) or []:
+            t0 = _meas_to_sec_render(song, exp, r.start_meas, time_shift)
+            t1 = None if r.end_meas is None else _meas_to_sec_render(song, exp, r.end_meas, time_shift)
+            if t1 is not None and t1 <= t0:
+                continue
+            gdb_r = max(-60.0, min(12.0, float(r.gain_db)))
+            g_lin = float(10.0 ** (gdb_r / 20.0))
+            auto_regions.append((t0, t1, g_lin, max(0.0, float(r.ramp_sec))))
         for clip in at.clips:
             resolved = format_project.resolve_audio_path(clip.path, song.source_path)
             if not resolved or not os.path.isfile(resolved):
@@ -166,6 +214,7 @@ def _collect_audio_clip_specs(
                 "eff_dur": eff_dur,
                 "gain_db": total_db,
                 "pan": pan,
+                "auto_regions": auto_regions,
             })
             used_tracks.add(ai)
     return specs, used_tracks, missing
@@ -215,11 +264,20 @@ def _mix_with_ffmpeg(
             if d_out > 0.0:
                 chain.append(f"afade=t=out:st={st_out:.4f}:d={d_out:.4f}")
         chain.append(f"volume={sp['gain_db']:.2f}dB")
-        lg = min(1.0, 1.0 - sp["pan"])
-        rg = min(1.0, 1.0 + sp["pan"])
-        chain.append(f"pan=stereo|c0={lg:.4f}*c0|c1={rg:.4f}*c1")
-        if sp["delay_ms"] > 0:
-            chain.append(f"adelay={sp['delay_ms']}|{sp['delay_ms']}")
+        auto_regs = sp.get("auto_regions") or []
+        if auto_regs:
+            if sp["delay_ms"] > 0:
+                chain.append(f"adelay={sp['delay_ms']}|{sp['delay_ms']}")
+            chain.append(f"volume='{_ffmpeg_gain_auto_expr(auto_regs)}':eval=frame")
+            lg = min(1.0, 1.0 - sp["pan"])
+            rg = min(1.0, 1.0 + sp["pan"])
+            chain.append(f"pan=stereo|c0={lg:.4f}*c0|c1={rg:.4f}*c1")
+        else:
+            lg = min(1.0, 1.0 - sp["pan"])
+            rg = min(1.0, 1.0 + sp["pan"])
+            chain.append(f"pan=stereo|c0={lg:.4f}*c0|c1={rg:.4f}*c1")
+            if sp["delay_ms"] > 0:
+                chain.append(f"adelay={sp['delay_ms']}|{sp['delay_ms']}")
         lbl = f"[a{ci}]"
         filters.append(f"[{in_idx}:a]" + ",".join(chain) + lbl)
         mix_labels.append(lbl)
@@ -357,25 +415,20 @@ def build_render_smf(
             sx = ev[1]
             if gm_translate and mt32gm.is_mt32_sysex(sx):
                 return []
-            if gm_translate or bend_override is not None:
-                gs_bend = mt32gm.parse_gs_bend_sysex(sx)
-                if gs_bend is not None:
-                    bch, bsemis = gs_bend
-                    out_b = []
-                    if bch != mt32gm.DRUM_CHANNEL:
-                        val = bend_override if bend_override is not None else bsemis
-                        out_b.extend(mt32gm.bend_sensitivity_events(bch, val))
-                    if gm_translate:
-                        return out_b
-                    return out_b + [ev]
+            gs_bend = mt32gm.parse_gs_bend_sysex(sx)
+            if gs_bend is not None:
+                bch, bsemis = gs_bend
+                out_b = []
+                if bch != mt32gm.DRUM_CHANNEL:
+                    val = bend_override if bend_override is not None else bsemis
+                    out_b.extend(mt32gm.bend_sensitivity_events(bch, val))
+                if gm_translate:
+                    return out_b
+                return out_b + [ev]
             if gm_translate and song_kind == "gs" and mt32gm.is_gs_sysex(sx):
                 return []
             res = [ev]
-            if (
-                allow_reset_reassert
-                and (gm_translate or bend_override is not None)
-                and mt32gm.is_synth_reset_sysex(sx)
-            ):
+            if allow_reset_reassert and init_bends and mt32gm.is_synth_reset_sysex(sx):
                 for bch, bsemis in sorted(init_bends.items()):
                     res.extend(mt32gm.bend_sensitivity_events(bch, bsemis))
             return res
@@ -397,6 +450,52 @@ def build_render_smf(
         time=0,
     ))
 
+    def _ctrl_part_setup_events() -> list[tuple]:
+        out: list[tuple] = []
+        gsd_params = getattr(song, "gsd_part_params", None) or {}
+        gsd_tones = getattr(song, "gsd_part_tones", None) or {}
+        cm6_params = getattr(song, "cm6_part_params", None) or {}
+        if song_kind != "mt32" and (gsd_params or gsd_tones):
+            chs = sorted(set(gsd_params) | set(gsd_tones))
+            for ch in chs:
+                is_d = (ch == mt32gm.DRUM_CHANNEL)
+                if ch in gsd_params:
+                    p = gsd_params[ch]
+                    if not gm_translate and not is_d:
+                        out.append(("control", ch, 0, int(p["bank_msb"]) & 0x7F))
+                        out.append(("control", ch, 32, 0))
+                    prog = int(p["program"]) & 0x7F
+                    if ch in overrides:
+                        prog = int(overrides[ch]) & 0x7F
+                    if not is_d or prog > 0 or ch in overrides:
+                        out.append(("program", ch, prog))
+                    out.append(("control", ch, 7, int(p["volume"]) & 0x7F))
+                    out.append(("control", ch, 10, int(p["pan"]) & 0x7F))
+                    out.append(("control", ch, 91, int(p["reverb"]) & 0x7F))
+                    out.append(("control", ch, 93, int(p["chorus"]) & 0x7F))
+                elif ch in gsd_tones:
+                    prog = int(gsd_tones[ch]) & 0x7F
+                    if ch in overrides:
+                        prog = int(overrides[ch]) & 0x7F
+                    if not is_d or prog > 0 or ch in overrides:
+                        out.append(("program", ch, prog))
+        elif gm_translate and song_kind == "mt32" and cm6_params:
+            for ch in sorted(cm6_params):
+                p = cm6_params[ch]
+                if ch != mt32gm.DRUM_CHANNEL and p.get("program") is not None:
+                    prog = mt32gm.map_program(ch, int(p["program"]))
+                    if ch in overrides:
+                        prog = int(overrides[ch]) & 0x7F
+                    out.append(("program", ch, prog & 0x7F))
+                elif ch in overrides:
+                    out.append(("program", ch, int(overrides[ch]) & 0x7F))
+                cc7 = max(0, min(127, round(int(p["level"]) * 127 / 100)))
+                cc10 = max(0, min(127, round((14 - int(p["pan"])) * 127 / 14)))
+                out.append(("control", ch, 7, cc7))
+                out.append(("control", ch, 10, cc10))
+                out.append(("control", ch, 91, 64 if p.get("reverb_on") else 0))
+        return out
+
     # Build initial setup messages at tick 0 mirroring Player._run().
     setup_events: list[tuple] = []
     has_mt32_sx = any(mt32gm.is_mt32_sysex(sx) for _t, sx in exp.sysex_events)
@@ -408,14 +507,11 @@ def build_render_smf(
         setup_events.append(("sysex", mt32gm.GM_RESET))
         for bch, bsemis in sorted(init_bends.items()):
             setup_events.extend(mt32gm.bend_sensitivity_events(bch, bsemis))
-        for ch in sorted(song.gsd_part_tones):
-            prog = song.gsd_part_tones[ch]
-            if ch in overrides:
-                prog = overrides[ch] & 0x7F
-            setup_events.append(("program", ch, prog))
-    elif gm_translate or bend_override is not None:
+    elif init_bends:
         for bch, bsemis in sorted(init_bends.items()):
             setup_events.extend(mt32gm.bend_sensitivity_events(bch, bsemis))
+    ctrl_setup = _ctrl_part_setup_events()
+    setup_events.extend(ctrl_setup)
 
     cond_items: list[tuple[int, int, str, Any]] = []
     seq = 0
@@ -429,9 +525,20 @@ def build_render_smf(
         cond_items.append((0, seq, "ev", sev))
         seq += 1
     for tick, sx in exp.sysex_events:
+        st = _shift(tick)
         for tev in _translate_ev(("sysex", sx), allow_reset_reassert=False):
-            cond_items.append((_shift(tick), seq, "ev", tev))
+            cond_items.append((st, seq, "ev", tev))
             seq += 1
+            if (tev[0] == "sysex"
+                    and mt32gm.is_synth_reset_sysex(tev[1])):
+                for bch, bsemis in sorted(init_bends.items()):
+                    for bev in mt32gm.bend_sensitivity_events(bch, bsemis):
+                        cond_items.append((st, seq, "ev", bev))
+                        seq += 1
+                if st == 0:
+                    for cev in ctrl_setup:
+                        cond_items.append((st, seq, "ev", cev))
+                        seq += 1
 
     cond_items.sort(key=lambda it: (it[0], it[1]))
     total_ticks = max(0, exp.total_ticks - time_shift) + _tail_ticks(song, exp.tempo_events, tail_sec)
@@ -587,11 +694,124 @@ def _run_fluidsynth(exe: str, sf2: str, mid_path: str, wav_path: str, sample_rat
         raise RuntimeError(f"fluidsynth render failed (rc={proc.returncode}): {err}")
 
 
+def _render_via_mixer_pipeline(
+    song: model.Song,
+    exp: model.Expanded,
+    wav_path: str,
+    *,
+    plug: synth_plugin_mod.SynthPlugin | None,
+    preset_id: str | None,
+    eff_cfg: dict[str, Any],
+    sample_rate: int,
+    gain: float,
+    gm_translate: bool,
+    program_overrides: dict[int, int] | None,
+    bend_override: int | None,
+    only_track_idx: int | None,
+    only_audio_idx: int | None,
+    include_audio: bool,
+    tail_sec: float,
+    time_shift: int,
+    audio_only: bool,
+) -> tuple[int, dict[int, int], str]:
+    """Unified block-by-block render through AudioReturnSynthBackend + AudioEngine + MixerEngine."""
+    import numpy as np
+
+    sr = int(sample_rate)
+    bs = 512
+    ae = audio_engine_mod.AudioEngine(song, null_output=True, sample_rate=sr, block_size=bs)
+    backend = None
+    sf2 = ""
+    notes_rendered = 0
+    init_bends: dict[int, int] = {}
+    try:
+        if include_audio and song.audio_tracks and only_track_idx is None:
+            ae.prepare(exp, time_shift=time_shift)
+            aud_end_frames = int(round(ae.audible_end_sec(exp, time_shift=time_shift) * sr))
+            if only_audio_idx is not None:
+                # Limit to the selected audio track's audible end
+                aud_end_frames = 0
+                with ae._lock:
+                    for pc in ae._prepared:
+                        if pc.track_idx == only_audio_idx:
+                            aud_end_frames = max(aud_end_frames, pc.timeline_start_frame + pc.length_frames)
+        else:
+            aud_end_frames = 0
+
+        midi_end_frames = 0
+        if not audio_only and plug is not None:
+            timeline = mixer_mod.compile_midi_timeline(
+                song,
+                exp,
+                sample_rate=sr,
+                gm_translate=gm_translate,
+                program_overrides=program_overrides,
+                bend_override=bend_override,
+                only_track_idx=only_track_idx,
+                tail_sec=tail_sec,
+                metronome=False,
+            )
+            init_bends = dict(timeline.init_bends)
+            notes_rendered = sum(
+                1 for _f, _s, _ti, _v, _oc, k, p in timeline.events
+                if k == "midi" and p and (p[0] & 0xF0) == 0x90 and (len(p) < 3 or p[2] > 0)
+            )
+            backend = synth_plugin_mod.open_audio_return_plugin(
+                plug,
+                preset_id,
+                sample_rate=sr,
+                block_size=bs,
+                channels=len(song.tracks) + 1,
+                gain=gain,
+                config=eff_cfg,
+            )
+            sf2 = str(backend.soundfont or "")
+            backend.configure_channels(timeline.drum_map)
+            ae.attach_midi_backend(backend)
+            ae.set_midi_timeline(timeline)
+            midi_end_frames = int(timeline.total_frames)
+
+        total_frames = max(midi_end_frames, aud_end_frames)
+        apply_master = (only_track_idx is None and only_audio_idx is None)
+        ae.mixer.reset()
+        ae.mixer.seed_gains(song)
+
+        os.makedirs(os.path.dirname(os.path.abspath(wav_path)), exist_ok=True)
+        with wave.open(wav_path, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            pos = 0
+            while pos < total_frames:
+                n = min(bs, total_frames - pos)
+                blk = ae.render_block(
+                    pos,
+                    n,
+                    apply_smoothing=False,
+                    only_track_idx=only_track_idx,
+                    only_audio_idx=only_audio_idx,
+                    apply_master=apply_master,
+                    live_midi=False,
+                )
+                pcm = np.clip(np.rint(blk * 32767.0), -32768.0, 32767.0).astype("<i2")
+                wf.writeframes(pcm.tobytes())
+                pos += n
+    finally:
+        if backend is not None:
+            backend.close()
+        ae.close()
+
+    return notes_rendered, init_bends, sf2
+
+
 def render_audio(
     song: model.Song,
     dest_path: str,
     *,
     soundfont: str | None = None,
+    synth_plugin: str | None = None,
+    synth_preset: str | None = None,
+    synth_config: dict[str, Any] | None = None,
     sample_rate: int = 44100,
     gain: float = 0.6,
     gm_translate: bool = True,
@@ -642,8 +862,46 @@ def render_audio(
         raise RuntimeError(f"audio track {only_audio_idx + 1} has no readable clips")
 
     sf2 = ""
+    synth_info: dict[str, Any] = {}
+    plug = None
+    preset_id: str | None = None
+    eff_cfg: dict[str, Any] = {}
+    use_audio_return = False
     if not audio_only:
-        exe, sf2 = _resolve_synth(soundfont)
+        sm = synth_plugin_mod.SynthManager()
+        if soundfont and synth_plugin is None:
+            plug, preset_obj, eff_cfg, eff_caps = sm.resolve_selection(
+                song,
+                plugin_id="fluidsynth",
+                preset_id=synth_preset or "fluidr3",
+                config={"soundfont": os.path.expanduser(str(soundfont)), **(synth_config or {})},
+            )
+        else:
+            plug, preset_obj, eff_cfg, eff_caps = sm.resolve_selection(
+                song,
+                plugin_id=synth_plugin,
+                preset_id=synth_preset,
+                config=synth_config,
+            )
+        preset_id = preset_obj.id if preset_obj is not None else synth_preset
+        if plug.builtin or not (preset_obj.capabilities.offline if preset_obj is not None else plug.capabilities.offline):
+            # Fallback to default FluidSynth plugin when song's realtime choice is offline-incompatible (e.g. midi_port/null).
+            if synth_plugin is None and plug.builtin:
+                plug, preset_obj, eff_cfg, eff_caps = sm.resolve_selection(
+                    None, plugin_id="fluidsynth", preset_id="fluidr3", config=synth_config
+                )
+                preset_id = preset_obj.id if preset_obj is not None else "fluidr3"
+            else:
+                raise synth_plugin_mod.SynthPluginError(
+                    f"synth '{plug.id}' does not support offline rendering"
+                )
+        use_audio_return = (eff_caps.audio_return == "per_channel") and (audio_engine_mod.np is not None)
+        synth_info = {
+            "plugin": plug.id,
+            "preset": preset_id,
+            "name": f"{plug.name}: {preset_obj.name}" if preset_obj is not None else plug.name,
+            "audio_return": eff_caps.audio_return,
+        }
     os.makedirs(os.path.dirname(dest), exist_ok=True)
 
     notes_rendered = 0
@@ -653,7 +911,48 @@ def render_audio(
         midi_wav = os.path.join(tmp, "midi.wav")
         wav_path = os.path.join(tmp, "render.wav")
         if audio_only:
-            _mix_with_ffmpeg(None, clip_specs, wav_path, sr)
+            if audio_engine_mod.np is not None:
+                notes_rendered, init_bends, sf2 = _render_via_mixer_pipeline(
+                    song,
+                    exp,
+                    wav_path,
+                    plug=None,
+                    preset_id=None,
+                    eff_cfg={},
+                    sample_rate=sr,
+                    gain=gn,
+                    gm_translate=gm_translate,
+                    program_overrides=program_overrides,
+                    bend_override=bend_override,
+                    only_track_idx=None,
+                    only_audio_idx=only_audio_idx,
+                    include_audio=include_audio,
+                    tail_sec=tail_sec,
+                    time_shift=time_shift,
+                    audio_only=True,
+                )
+            else:
+                _mix_with_ffmpeg(None, clip_specs, wav_path, sr)
+        elif use_audio_return:
+            notes_rendered, init_bends, sf2 = _render_via_mixer_pipeline(
+                song,
+                exp,
+                wav_path,
+                plug=plug,
+                preset_id=preset_id,
+                eff_cfg=eff_cfg,
+                sample_rate=sr,
+                gain=gn,
+                gm_translate=gm_translate,
+                program_overrides=program_overrides,
+                bend_override=bend_override,
+                only_track_idx=only_track_idx,
+                only_audio_idx=only_audio_idx,
+                include_audio=include_audio,
+                tail_sec=tail_sec,
+                time_shift=time_shift,
+                audio_only=False,
+            )
         else:
             smf_info = build_render_smf(
                 song,
@@ -666,7 +965,12 @@ def render_audio(
             )
             notes_rendered = smf_info["notes"]
             init_bends = smf_info["init_bends"]
-            _run_fluidsynth(exe, sf2, mid_path, midi_wav, sr, gn)
+            assert plug is not None
+            rres = synth_plugin_mod.render_smf_with_plugin(
+                plug, preset_id, mid_path, midi_wav,
+                sample_rate=sr, gain=gn, config=eff_cfg,
+            )
+            sf2 = str(rres.get("soundfont") or "")
             if clip_specs:
                 _mix_with_ffmpeg(midi_wav, clip_specs, wav_path, sr)
             else:
@@ -687,6 +991,7 @@ def render_audio(
         "sample_rate": sr,
         "gain": gn,
         "soundfont": sf2,
+        "synth": synth_info,
         "normalized": norm_info,
         "notes": notes_rendered,
         "init_bends": init_bends,
@@ -704,6 +1009,9 @@ def render_stems(
     *,
     fmt: str = "wav",
     soundfont: str | None = None,
+    synth_plugin: str | None = None,
+    synth_preset: str | None = None,
+    synth_config: dict[str, Any] | None = None,
     sample_rate: int = 44100,
     gain: float = 0.6,
     gm_translate: bool = True,
@@ -740,6 +1048,9 @@ def render_stems(
             song,
             stem_path,
             soundfont=soundfont,
+            synth_plugin=synth_plugin,
+            synth_preset=synth_preset,
+            synth_config=synth_config,
             sample_rate=sample_rate,
             gain=gain,
             gm_translate=gm_translate,
@@ -773,6 +1084,9 @@ def render_stems(
                 song,
                 stem_path,
                 soundfont=soundfont,
+                synth_plugin=synth_plugin,
+                synth_preset=synth_preset,
+                synth_config=synth_config,
                 sample_rate=sample_rate,
                 gain=gain,
                 gm_translate=gm_translate,

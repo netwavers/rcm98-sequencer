@@ -156,7 +156,7 @@ def test_import_midi_and_controller():
 
         mel = _make_melody_wav(os.path.join(tmp, "vox.wav"))
         ctrl = SessionController(audio_mode="null")
-        ctrl.song_new(title="A4_CTRL", tracks=6, time_base=48, tempo=120)
+        ctrl.song_new(title="A4_CTRL", tracks=6, tempo=120)
         assert ctrl.audio_track_op("add", path=mel, name="Vocal")["ok"]
         r_tm = ctrl.audio_track_op("to_midi", audio_track=1, mode="mono", quantize=16)
         assert r_tm["ok"] and r_tm["notes"] >= 3, r_tm

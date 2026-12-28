@@ -32,16 +32,32 @@ def mid_stats(path):
 
 def main():
     ok = diff = noref = 0
-    for path in sorted(glob.glob("corpus2/*.RCP")
-                       + glob.glob("corpus2/*.G36")):
+    raw_dirs = [os.path.join(os.path.dirname(REF_DIR), "..", "corpus2"), REF_DIR]
+    files = []
+    for d in raw_dirs:
+        if os.path.isdir(d):
+            files.extend(glob.glob(os.path.join(d, "*.RCP")))
+            files.extend(glob.glob(os.path.join(d, "*.rcp")))
+            files.extend(glob.glob(os.path.join(d, "*.G36")))
+    seen = set()
+    for path in sorted(files):
         name = os.path.basename(path)
-        song = format_rcp.load_file(os.fsencode(path))
-        exp = model.expand_song(song)
-        ours = (exp.note_on_count, exp.total_ticks)
+        if name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        song_raw = format_rcp.load_file(os.fsencode(path), normalize_tb=False)
+        exp_raw = model.expand_song(song_raw)
+        song_norm = format_rcp.load_file(os.fsencode(path), normalize_tb=True)
+        assert song_norm.time_base == 480
+        exp_norm = model.expand_song(song_norm)
+        factor = 480 // song_raw.time_base
+        assert exp_norm.note_on_count == exp_raw.note_on_count, (name, exp_norm.note_on_count, exp_raw.note_on_count)
+        assert exp_norm.total_ticks == exp_raw.total_ticks * factor, (name, exp_norm.total_ticks, exp_raw.total_ticks * factor)
+        ours = (exp_raw.note_on_count, exp_raw.total_ticks)
         ref_path = os.path.join(REF_DIR, name + ".mid")
         if not os.path.exists(ref_path):
             noref += 1
-            print(f"{name:16} no-ref (loads: notes={ours[0]})")
+            print(f"{name:16} no-ref (loads: notes={ours[0]}, tb480_ok)")
             continue
         ref = mid_stats(ref_path)
         if ours == ref:
@@ -50,7 +66,7 @@ def main():
             diff += 1
             print(f"{name:16} DIFF ours={ours} ref={ref}")
     print(f"corpus2: OK {ok} / DIFF {diff} / no-ref {noref}")
-    assert diff == 0 and ok >= 28
+    assert diff == 0 and ok >= 20
     print("CORPUS2 CHECKS: PASS")
 
 

@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from . import (
     ai_assist,
+    audio_analysis,
     audio_to_midi,
     format_project,
     format_rcp,
@@ -27,11 +28,13 @@ from . import (
     format_smf,
     format_smf_export,
     lane,
+    mixer as mixer_mod,
     model,
     mt32gm,
     player as player_mod,
     render as render_mod,
     rhythm,
+    synth_plugin as synth_plugin_mod,
     theory,
 )
 from .instnames import GM_NAMES
@@ -190,6 +193,7 @@ class SessionController:
         )
         self.undo_stack = undo_stack if undo_stack is not None else model.UndoStack()
         self.extra_drum_notes = extra_drum_notes if extra_drum_notes is not None else set()
+        self.ab_preview = model.AbPreview()
         self.meas_clip: list | None = None
         self.track_clip: dict | None = None
         self.audio_mode = (audio_mode or "auto").lower()
@@ -211,6 +215,8 @@ class SessionController:
         def _on_mutated(label: str):
             app._clamp_cursors()
             app._fix_field()
+            if hasattr(app, "_invalidate_chords"):
+                app._invalidate_chords()
             app.status = f"[MCP] {label}"
 
         def _on_song_replaced(song: model.Song, label: str):
@@ -224,9 +230,11 @@ class SessionController:
             app.rhythm_override = None
             app.lane_param = None
             app.wide = False
+            if hasattr(app, "_invalidate_chords"):
+                app._invalidate_chords()
             app.status = f"[MCP] {label}"
 
-        return cls(
+        ctrl = cls(
             song=app.song,
             player=app.player,
             undo_stack=app.undo_stack,
@@ -241,6 +249,9 @@ class SessionController:
             get_backend_info=lambda: str(app.backend_info),
             set_backend_info=lambda v: setattr(app, "backend_info", str(v)),
         )
+        if hasattr(app, "ab_preview") and app.ab_preview is not None:
+            ctrl.ab_preview = app.ab_preview
+        return ctrl
 
     # -- internal state helpers -------------------------------------------
     @property
@@ -273,9 +284,39 @@ class SessionController:
         if self._on_mutated:
             self._on_mutated(label)
 
+    def _sync_synth_from_song(self, song: model.Song, *, allow_spawn: bool = False) -> None:
+        sm = self.player.synth_manager
+        saved = synth_plugin_mod.get_song_synth(song)
+        if not saved:
+            return
+        try:
+            plug, preset, cfg, caps = sm.resolve_selection(song)
+        except synth_plugin_mod.SynthPluginError:
+            return
+        if allow_spawn and self.audio_mode != "null" and not self._attached:
+            if (
+                plug.id != sm.active_plugin_id
+                or (preset.id if preset else None) != sm.active_preset_id
+            ):
+                try:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        res = self.player.switch_synth(
+                            plug.id, preset.id if preset else None, cfg,
+                            null_mode=False, save_to_song=False,
+                        )
+                    self.backend_info = res["message"]
+                    return
+                except synth_plugin_mod.SynthPluginError as exc:
+                    self.backend_info = str(exc)
+        sm.set_active_metadata(plug, preset, cfg)
+        self.player.audio_engine.set_plugin_latency_ms(float(caps.latency_ms))
+        self.player.gm_translate = synth_plugin_mod.recommended_gm_translate(song, caps)
+
     def _notify_song_replaced(self, song: model.Song, label: str):
         self.song = song
+        self.ab_preview.reset()
         self.player.load_song(song)
+        self._sync_synth_from_song(song, allow_spawn=self._audio_initialized)
         self.undo_stack.clear()
         self.dirty = False
         if self._on_song_replaced:
@@ -301,7 +342,7 @@ class SessionController:
         return mi, tr.measures[mi]
 
     def _ensure_audio(self):
-        """Lazily initialize FluidSynth / ALSA MIDI in standalone Mode A."""
+        """Lazily initialize SynthPlugin / ALSA MIDI in standalone Mode A."""
         if self._audio_initialized or self._attached:
             return
         self._audio_initialized = True
@@ -312,15 +353,28 @@ class SessionController:
             backend = None
             info = ""
             gm_translate = False
+            sm = self.player.synth_manager
             if self.audio_mode in ("auto", "fluidsynth"):
-                soundfonts = player_mod.find_soundfonts()
-                if player_mod.find_fluidsynth() and soundfonts:
-                    backend, proc, info = player_mod.start_fluidsynth(soundfonts[0])
-                    if backend is not None:
-                        self._fluidsynth_proc = proc
-                        gm_translate = True
+                try:
+                    plug, preset, cfg, caps = sm.resolve_selection(self.song)
+                    backend, res_info = sm.start_realtime(
+                        plug.id, preset.id if preset else None, cfg, null_mode=False
+                    )
+                    info = res_info.get("message", "")
+                    gm_translate = synth_plugin_mod.recommended_gm_translate(self.song, caps)
+                except synth_plugin_mod.SynthPluginError as exc:
+                    info = str(exc)
+                    backend = None
             if backend is None and self.audio_mode in ("auto", "midi"):
                 backend, info2 = player_mod.open_output()
+                is_null = isinstance(backend, player_mod.NullBackend)
+                key = "null" if is_null else "midi_port"
+                if key in sm.registry:
+                    sm.set_active_metadata(
+                        sm.registry[key], None, {},
+                        label_override=backend.name,
+                        short_override=("null" if is_null else backend.name[:12]),
+                    )
                 info = f"{info} {info2}".strip() if info else info2
             if backend is not None:
                 try:
@@ -332,21 +386,16 @@ class SessionController:
                 self.player.audio_engine.set_null_output(
                     isinstance(backend, player_mod.NullBackend)
                 )
+                self.player.audio_engine.set_plugin_latency_ms(
+                    float(sm.active_capabilities.latency_ms)
+                )
                 self.backend_info = info or "audio ready"
 
     def close(self):
         if self._attached:
             return
         try:
-            self.player.stop()
-        except Exception:
-            pass
-        try:
-            self.player.audio_engine.close()
-        except Exception:
-            pass
-        try:
-            self.player.backend.close()
+            self.player.close()
         except Exception:
             pass
         if self._fluidsynth_proc is not None:
@@ -387,25 +436,26 @@ class SessionController:
         self,
         title: str = "UNTITLED",
         tracks: int = 18,
-        time_base: int = 48,
-        tempo: int = 120,
+        time_base: int = model.INTERNAL_TIME_BASE,
+        tempo: float = 120.0,
         beat_n: int = 4,
         beat_d: int = 4,
         key: str = "C",
     ) -> dict[str, Any]:
         if not (1 <= int(tracks) <= 36):
             return _err("tracks must be 1..36")
-        if not (24 <= int(time_base) <= 960):
-            return _err("time_base must be 24..960")
-        if not (20 <= int(tempo) <= 300):
+        if int(time_base) != model.INTERNAL_TIME_BASE:
+            return _err(f"time_base is unified to {model.INTERNAL_TIME_BASE} (TB480)")
+        tempo_f = round(float(tempo), 3)
+        if not (20.0 <= tempo_f <= 300.0):
             return _err("tempo must be 20..300")
         if not (1 <= int(beat_n) <= 32 and int(beat_d) in (1, 2, 4, 8, 16, 32)):
             return _err(f"invalid beat signature {beat_n}/{beat_d}")
         song = model.new_song(
             title=str(title),
             tracks=int(tracks),
-            time_base=int(time_base),
-            tempo=int(tempo),
+            time_base=model.INTERNAL_TIME_BASE,
+            tempo=tempo_f,
             beat_n=int(beat_n),
             beat_d=int(beat_d),
         )
@@ -452,9 +502,14 @@ class SessionController:
         except (model.RcmError, OSError, ValueError) as exc:
             return _err(f"save failed: {exc}")
         self.dirty = False
+        warn_list = list(stats.get("warnings") or [])
         if self._on_mutated:
-            self._on_mutated(f"SAVED {fmt.upper()}: {os.path.basename(dest)}")
-        return _ok(format=fmt, stats=stats)
+            suffix = f" [WARN: {warn_list[0]}]" if warn_list else ""
+            self._on_mutated(f"SAVED {fmt.upper()}: {os.path.basename(dest)}{suffix}")
+        out = _ok(format=fmt, stats=stats)
+        if warn_list:
+            out["warnings"] = warn_list
+        return out
 
     def song_info(self) -> dict[str, Any]:
         song = self.song
@@ -494,6 +549,7 @@ class SessionController:
             beat_d=song.beat_d,
             key=model.key_name(song.key),
             time_base=song.time_base,
+            source_time_base=int(getattr(song, "source_time_base", song.time_base)),
             nominal_measure_ticks=model.nominal_measure_ticks(song),
             play_bias=song.play_bias,
             max_measures=song.max_measures(),
@@ -506,29 +562,78 @@ class SessionController:
             undo_depth=len(self.undo_stack._undo),
             redo_depth=len(self.undo_stack._redo),
             player=self._player_status_dict(),
+            sections=[
+                {"meas": int(s.meas) + 1, "name": s.name, "lyrics": s.lyrics}
+                for s in song.sections
+            ],
             tracks=tracks,
         )
+
+    def _sections_list(self) -> list[dict[str, Any]]:
+        return [
+            {"meas": int(s.meas) + 1, "name": s.name, "lyrics": s.lyrics}
+            for s in sorted(self.song.sections, key=lambda x: x.meas)
+        ]
+
+    def _sec_to_meas_0based(self, time_sec: float) -> int:
+        from . import audio_engine
+        song = self.song
+        exp = model.expand_song(song, include_muted=True)
+        target = max(0.0, float(time_sec) - float(song.audio_offset_ms) / 1000.0)
+        nominal = model.nominal_measure_ticks(song)
+        offsets = exp.measure_offsets or [0]
+        last_m = len(offsets) - 1
+        for mi in range(len(offsets)):
+            t_cur = audio_engine._tempo_tick_to_seconds(song.time_base, exp.tempo_events, offsets[mi])
+            if mi + 1 < len(offsets):
+                t_nxt = audio_engine._tempo_tick_to_seconds(song.time_base, exp.tempo_events, offsets[mi + 1])
+                if target < t_nxt:
+                    return mi
+            else:
+                if target <= t_cur:
+                    return mi
+        # Extrapolate past end of MIDI measures using final tempo.
+        t_last = audio_engine._tempo_tick_to_seconds(song.time_base, exp.tempo_events, offsets[last_m])
+        upb = exp.tempo_events[-1][1] if exp.tempo_events else 500000.0
+        bar_sec = max(0.05, (nominal / float(max(1, song.time_base))) * (upb / 1e6))
+        return last_m + max(0, int((target - t_last) // bar_sec))
 
     def song_config(
         self,
         title: str | None = None,
-        tempo: int | None = None,
+        tempo: float | None = None,
         beat: str | None = None,
         key: str | None = None,
         time_base: int | None = None,
         play_bias: int | None = None,
         auto_key: bool = False,
+        section_op: str | None = None,
+        section_meas: int | None = None,
+        section_name: str | None = None,
+        section_lyrics: str | None = None,
+        sections: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         song = self.song
         changes = []
+        sec_action = str(section_op).strip().lower() if section_op is not None else None
+        if sec_action == "list" and all(
+            v is None for v in (title, tempo, beat, key, time_base, play_bias, sections)
+        ) and not auto_key:
+            return _ok(op="list", sections=self._sections_list())
+
         new_beat = _parse_beat(beat) if beat is not None else None
         new_key = model.parse_key_name(key) if key is not None else None
-        if tempo is not None and not (20 <= int(tempo) <= 300):
-            return _err("tempo must be 20..300")
-        if time_base is not None and not (24 <= int(time_base) <= 960):
-            return _err("time_base must be 24..960")
+        tempo_f = None
+        if tempo is not None:
+            tempo_f = round(float(tempo), 3)
+            if not (20.0 <= tempo_f <= 300.0):
+                return _err("tempo must be 20..300")
+        if time_base is not None and int(time_base) != model.INTERNAL_TIME_BASE:
+            return _err(f"time_base is fixed to {model.INTERNAL_TIME_BASE} (TB480)")
         if play_bias is not None and not (-63 <= int(play_bias) <= 63):
             return _err("play_bias must be -63..63")
+        if sec_action is not None and sec_action not in ("list", "set", "remove", "clear", "import_suno"):
+            return _err(f"invalid section_op {section_op!r} (expected list|set|remove|clear|import_suno)")
 
         detected = None
         if auto_key:
@@ -540,8 +645,8 @@ class SessionController:
         if title is not None:
             song.title = str(title).encode("cp932", "replace")[:64]
             changes.append("title")
-        if tempo is not None:
-            song.tempo = int(tempo)
+        if tempo_f is not None:
+            model.set_song_tempo(song, tempo_f)
             changes.append("tempo")
         if new_beat is not None:
             song.beat_n, song.beat_d = new_beat
@@ -550,7 +655,7 @@ class SessionController:
             song.key = new_key
             changes.append("key")
         if time_base is not None:
-            song.time_base = int(time_base)
+            song.time_base = model.INTERNAL_TIME_BASE
             changes.append("time_base")
         if play_bias is not None:
             song.play_bias = int(play_bias)
@@ -559,6 +664,47 @@ class SessionController:
             dkey, dscore = detected
             song.key = model.parse_key_name(dkey)
             changes.append(f"auto_key={dkey}(r={dscore:.2f})")
+
+        try:
+            if sec_action == "set":
+                if section_meas is None or not section_name:
+                    raise ValueError("section_op='set' requires section_meas (1-based) and section_name")
+                model.set_section_marker(song, int(section_meas) - 1, str(section_name), str(section_lyrics or ""))
+                changes.append("section_set")
+            elif sec_action == "remove":
+                if section_meas is None:
+                    raise ValueError("section_op='remove' requires section_meas (1-based)")
+                model.remove_section_marker(song, int(section_meas) - 1)
+                changes.append("section_remove")
+            elif sec_action == "clear":
+                song.sections.clear()
+                changes.append("section_clear")
+            elif sec_action == "import_suno":
+                if not section_lyrics:
+                    raise ValueError("section_op='import_suno' requires section_lyrics text")
+                model.import_suno_sections(song, str(section_lyrics), replace=True)
+                changes.append("section_import_suno")
+
+            if sections is not None:
+                song.sections.clear()
+                for item in sections:
+                    if not isinstance(item, dict):
+                        raise ValueError("sections items must be dicts")
+                    nm = str(item.get("name", "")).strip()
+                    if not nm:
+                        continue
+                    lyr = str(item.get("lyrics", ""))
+                    if "meas" in item and item["meas"] is not None:
+                        mi = int(item["meas"]) - 1
+                    elif "time_sec" in item and item["time_sec"] is not None:
+                        mi = self._sec_to_meas_0based(float(item["time_sec"]))
+                    else:
+                        raise ValueError("section entry requires 'meas' (1-based) or 'time_sec'")
+                    model.set_section_marker(song, mi, nm, lyr)
+                changes.append("sections")
+        except ValueError as exc:
+            self.undo_stack.undo(song)
+            return _err(str(exc))
 
         self._notify_mutated("CONF " + ",".join(changes or ["noop"]))
         return _ok(
@@ -569,6 +715,7 @@ class SessionController:
             key=model.key_name(song.key),
             time_base=song.time_base,
             play_bias=song.play_bias,
+            sections=self._sections_list(),
             detected_key=({"key": detected[0], "score": round(detected[1], 4)} if detected else None),
         )
 
@@ -665,6 +812,12 @@ class SessionController:
         op: str,
         track: int,
         target_track: int | None = None,
+        dest_track: int | None = None,
+        choices: Any = "auto",
+        start_meas: int = 1,
+        end_meas: int | None = None,
+        mute_sources: bool = True,
+        key: str | None = None,
     ) -> dict[str, Any]:
         action = str(op).strip().lower()
         ti, tr = self._get_track(track)
@@ -705,6 +858,49 @@ class SessionController:
             model.merge_tracks(self.song, tr, src_measures)
             self._notify_mutated(f"MERGE {src_lbl}->TRK{ti + 1}")
             return _ok(op="merge", track=ti + 1, source=src_lbl, measures=len(tr.measures))
+        if action == "compare_takes":
+            if target_track is None:
+                return _err("compare_takes requires target_track (take B, 1-based)")
+            ti_b, _tr_b = self._get_track(target_track)
+            sm = max(0, int(start_meas) - 1)
+            em = None if end_meas is None else max(sm, int(end_meas) - 1)
+            try:
+                res = theory.compare_midi_takes(
+                    self.song, ti, ti_b, start_meas=sm, end_meas=em, key_sig=key
+                )
+            except ValueError as exc:
+                return _err(str(exc))
+            return _ok(op="compare_takes", **res)
+        if action == "comp_takes":
+            if target_track is None:
+                return _err("comp_takes requires target_track (take B, 1-based)")
+            ti_b, _tr_b = self._get_track(target_track)
+            sm = max(0, int(start_meas) - 1)
+            em = None if end_meas is None else max(sm, int(end_meas) - 1)
+            dest_idx = None
+            if dest_track is not None:
+                dest_idx, _dtr = self._get_track(dest_track)
+            try:
+                if choices is None or (isinstance(choices, str) and choices.strip().lower() == "auto"):
+                    cmp = theory.compare_midi_takes(
+                        self.song, ti, ti_b, start_meas=sm, end_meas=em, key_sig=key
+                    )
+                    cmap = {
+                        m["meas"] - 1: ("A" if m["recommended"] in ("A", "tie") else "B")
+                        for m in cmp["measures"]
+                    }
+                else:
+                    cmap = model.parse_comp_choices(choices, start_meas=sm, end_meas=em)
+                self.undo_stack.push(self.song, f"comp TRK{ti + 1}+TRK{ti_b + 1}")
+                res = model.comp_midi_takes(
+                    self.song, ti, ti_b, cmap,
+                    dest_track_idx=dest_idx,
+                    mute_sources=bool(mute_sources),
+                )
+            except ValueError as exc:
+                return _err(str(exc))
+            self._notify_mutated(f"COMP T{ti + 1}+T{ti_b + 1}->TRK{res['dest_track']}")
+            return _ok(op="comp_takes", **res)
         return _err(f"invalid track_op {op!r}")
 
     # -- C. Measures / Structure / Bulk Notes (3) -------------------------
@@ -1028,19 +1224,55 @@ class SessionController:
     def transform(
         self,
         track: int,
-        meas: int,
-        op: str,
-        value: str | int,
+        meas: int = 1,
+        op: str = "",
+        value: str | int = "",
         start_idx: int | None = None,
         end_idx: int | None = None,
+        end_meas: int | None = None,
+        scale_mode: str = "remove",
+        merge_gap_ticks: int | None = None,
+        min_gt: int | None = None,
+        dry_run: bool = False,
+        key: str | None = None,
     ) -> dict[str, Any]:
         ti, tr = self._get_track(track)
+        action = str(op).strip().lower()
+        if action == "cleanup":
+            if not tr.measures:
+                return _err("track has no measures")
+            sm = max(0, int(meas) - 1) if meas is not None else 0
+            em = (len(tr.measures) - 1) if end_meas is None else max(sm, int(end_meas) - 1)
+            ks = key if key is not None else model.key_name(self.song.key)
+            if not dry_run:
+                self.undo_stack.push(self.song, f"cleanup TRK{ti + 1}")
+            try:
+                stats = model.cleanup_track(
+                    self.song,
+                    tr,
+                    start_meas=sm,
+                    end_meas=em,
+                    key_sig=ks,
+                    scale_mode=scale_mode,
+                    merge_gap_ticks=merge_gap_ticks,
+                    min_gt=min_gt,
+                    dry_run=bool(dry_run),
+                )
+            except (ValueError, TypeError) as exc:
+                if not dry_run:
+                    self.undo_stack.undo(self.song)
+                return _err(str(exc))
+            if not dry_run:
+                self._notify_mutated(
+                    f"CLEAN TRK{ti + 1} {stats['notes_before']}->{stats['notes_after']}n"
+                )
+            return _ok(op="cleanup", track=ti + 1, **stats)
+
         mi, m = self._get_measure(tr, meas, ensure=False)
         if not m:
             return _err(f"measure {mi + 1} is empty")
         lo = 0 if start_idx is None else int(start_idx)
         hi = (len(m) - 1) if end_idx is None else int(end_idx)
-        action = str(op).strip().lower()
         self.undo_stack.push(self.song, f"transform {action} TRK{ti + 1} m{mi + 1}")
         try:
             if action == "transpose":
@@ -1057,10 +1289,27 @@ class SessionController:
                 changed = model.transform_gate_ratio(self.song, tr, mi, lo, hi, int(value))
             elif action == "quantize":
                 changed = model.transform_quantize(self.song, tr, mi, lo, hi, int(value))
+            elif action == "scale_remove":
+                ks = str(value).strip() if str(value).strip() else (key or model.key_name(self.song.key))
+                res = model.transform_scale_filter(self.song, tr, mi, lo, hi, ks, mode="remove")
+                changed = res["changed"]
+            elif action == "scale_snap":
+                ks = str(value).strip() if str(value).strip() else (key or model.key_name(self.song.key))
+                res = model.transform_scale_filter(self.song, tr, mi, lo, hi, ks, mode="snap")
+                changed = res["changed"]
+            elif action == "merge_splits":
+                gap = max(1, self.song.time_base // 8) if str(value).strip() == "" else int(value)
+                res = model.transform_merge_splits(self.song, tr, mi, lo, hi, gap)
+                changed = res["changed"]
+            elif action == "min_duration":
+                mg = max(1, self.song.time_base // 8) if str(value).strip() == "" else int(value)
+                res = model.transform_min_duration(self.song, tr, mi, lo, hi, mg, mode="remove")
+                changed = res["changed"]
             else:
                 raise ValueError(
                     f"invalid transform op {op!r} "
-                    "(transpose|vel_offset|vel_ramp|gate_ratio|quantize)"
+                    "(transpose|vel_offset|vel_ramp|gate_ratio|quantize|"
+                    "scale_remove|scale_snap|merge_splits|min_duration|cleanup)"
                 )
         except (ValueError, TypeError) as exc:
             self.undo_stack.undo(self.song)
@@ -1282,6 +1531,8 @@ class SessionController:
             "song_kind": self.player.song_kind,
             "bend_override": self.player.bend_override,
             "backend_info": self.backend_info,
+            "ab_preview": self.ab_preview.status_dict(),
+            "synth": self.player.synth_manager.active_dict(self.song),
         }
 
     def player_transport(
@@ -1295,6 +1546,7 @@ class SessionController:
         duration_ms: int = 250,
         audio_track: int | None = None,
         clip_idx: int = 0,
+        ab_mode: str = "audio",
     ) -> dict[str, Any]:
         action = str(op).strip().lower()
         if action == "status":
@@ -1339,6 +1591,21 @@ class SessionController:
             if not ok:
                 return _err(f"could not audition audio track {ai + 1} clip {clip_idx}")
             return _ok(op="audition_audio", audio_track=ai + 1, clip_idx=int(clip_idx), duration_ms=int(dur * 1000))
+        if action == "ab_preview":
+            ai = None
+            mi = None
+            if audio_track is not None:
+                ai, _at = self._get_audio_track(audio_track)
+            if track is not None:
+                mi, _tr = self._get_track(track)
+            try:
+                ab_st = self.ab_preview.apply(self.song, ab_mode, audio_idx=ai, midi_idx=mi)
+            except ValueError as exc:
+                return _err(str(exc))
+            if self.player.state == "playing":
+                self.player.sync_mute_solo()
+            self._notify_mutated(f"AB {ab_st['mode'].upper()}", refresh_player=False, mark_dirty=False)
+            return _ok(op="ab_preview", **self._player_status_dict())
         return _err(f"invalid player_transport op {op!r}")
 
     def player_config(
@@ -1351,8 +1618,14 @@ class SessionController:
         clear_bend_override: bool = False,
         port: str | None = None,
         list_ports: bool = False,
+        synth_plugin: str | None = None,
+        synth_preset: str | None = None,
+        synth_config: dict[str, Any] | None = None,
+        list_synths: bool = False,
+        save_to_song: bool = True,
     ) -> dict[str, Any]:
         port_msg = None
+        synth_warnings: list[str] = []
         if clear_loop:
             self.player.set_loop(None, None)
         elif loop_range is not None:
@@ -1369,7 +1642,34 @@ class SessionController:
             if not 1 <= val <= 24:
                 return _err("bend_override must be 1..24")
             self.player.set_bend_override(val)
-        if port is not None:
+        if synth_plugin is not None or synth_preset is not None:
+            sm = self.player.synth_manager
+            pid = synth_plugin or sm.active_plugin_id
+            if pid == "null" and synth_plugin is None:
+                pid = synth_plugin_mod.DEFAULT_PLUGIN_ID
+            try:
+                # Validate plugin/preset before mutating undo/song state.
+                sm.resolve_selection(None, plugin_id=pid, preset_id=synth_preset, config=synth_config)
+                if save_to_song:
+                    self.undo_stack.push(self.song, f"switch synth {pid}")
+                use_null = (self.audio_mode == "null" and not self._attached)
+                with contextlib.redirect_stdout(sys.stderr):
+                    sw = self.player.switch_synth(
+                        pid, synth_preset, synth_config,
+                        null_mode=use_null, save_to_song=bool(save_to_song),
+                    )
+                if gm_translate is not None:
+                    self.player.gm_translate = bool(gm_translate)
+                self.backend_info = sw["message"]
+                port_msg = sw["message"]
+                synth_warnings = list(sw.get("warnings") or [])
+                if save_to_song:
+                    self._notify_mutated(
+                        f"SYNTH -> {sm.active_short_label}", refresh_player=False
+                    )
+            except synth_plugin_mod.SynthPluginError as exc:
+                return _err(str(exc))
+        elif port is not None:
             self._audio_initialized = True
             with contextlib.redirect_stdout(sys.stderr):
                 port_msg = self.player.switch_output(str(port))
@@ -1378,8 +1678,12 @@ class SessionController:
         res = self._player_status_dict()
         if port_msg is not None:
             res["port_message"] = port_msg
+        if synth_warnings:
+            res["warnings"] = synth_warnings
         if list_ports or port is not None:
             res["available_ports"] = ports
+        if list_synths:
+            res["available_synths"] = self.player.synth_manager.catalog()
         return _ok(**res)
 
     def theory_analyze(
@@ -1389,8 +1693,41 @@ class SessionController:
         meas: int = 1,
         param: str | None = None,
         width: int = 32,
+        key: str | None = None,
+        start_meas: int = 1,
+        end_meas: int | None = None,
+        simple: bool = False,
+        include_slash: bool = True,
+        split_bars: str = "auto",
     ) -> dict[str, Any]:
         action = str(op).strip().lower()
+        if action == "chords":
+            tr_list = None
+            if track is not None:
+                ti, _tr = self._get_track(track)
+                tr_list = [ti]
+            sm = max(0, int(start_meas) - 1)
+            em = None if end_meas is None else max(sm, int(end_meas) - 1)
+            try:
+                res = theory.detect_song_chords(
+                    self.song,
+                    start_meas=sm,
+                    end_meas=em,
+                    key_sig=key,
+                    tracks=tr_list,
+                    include_slash=bool(include_slash),
+                    simple=bool(simple),
+                    split_bars=split_bars,
+                )
+            except ValueError as exc:
+                return _err(str(exc))
+            return _ok(op="chords", **res)
+        if action == "quality":
+            if track is None:
+                return _err("quality requires track (1-based)")
+            ti, _tr = self._get_track(track)
+            report = theory.analyze_track_quality(self.song, ti, key_sig=key)
+            return _ok(op="quality", **report)
         if action == "detect_key":
             det = theory.detect_song_key(self.song)
             if det is None:
@@ -1436,7 +1773,7 @@ class SessionController:
                 bend_range=bend_range,
                 points=pts,
             )
-        return _err(f"invalid theory_analyze op {op!r} (expected detect_key|controller_lane)")
+        return _err(f"invalid theory_analyze op {op!r} (expected detect_key|controller_lane|quality|chords)")
 
     # -- MCP Resources ----------------------------------------------------
     def resource_song_summary(self) -> str:
@@ -1499,6 +1836,16 @@ class SessionController:
             "gain_db": float(at.gain_db),
             "pan": float(at.pan),
             "clips": clips,
+            "gain_automation": [
+                {
+                    "start_meas": int(r.start_meas) + 1,
+                    "end_meas": None if r.end_meas is None else int(r.end_meas),  # 1-based inclusive
+                    "gain_db": float(r.gain_db),
+                    "ramp_sec": float(r.ramp_sec),
+                    "label": str(r.label),
+                }
+                for r in getattr(at, "gain_automation", None) or []
+            ],
         }
 
     def _audio_tracks_summary(self) -> list[dict[str, Any]]:
@@ -1527,6 +1874,18 @@ class SessionController:
         mode: str = "auto",
         target_track: int | None = None,
         quantize: int = 16,
+        bpm_min: float = 60.0,
+        bpm_max: float = 200.0,
+        hint_bpm: float | None = None,
+        apply: bool = False,
+        end_meas: int | None = None,
+        ramp_sec: float | None = None,
+        label: str | None = None,
+        take_b: int | None = None,
+        choices: Any = None,
+        target_audio_track: int | None = None,
+        crossfade_sec: float = 0.05,
+        mute_sources: bool = True,
     ) -> dict[str, Any]:
         """Manage Audio Tracks (1-based) and clips (0-based) with full Undo support."""
         action = str(op).strip().lower()
@@ -1814,16 +2173,182 @@ class SessionController:
             self._notify_mutated(f"IMP-MID {res['count']}trk ({res['notes_total']}n)")
             return _ok(op="import_midi", **res)
 
+        if action == "fit_tempo":
+            ai = None
+            if audio_track is not None:
+                ai, _at = self._get_audio_track(audio_track)
+            ci = 0 if clip_idx is None else int(clip_idx)
+            try:
+                res = audio_analysis.fit_song_tempo(
+                    self.song,
+                    audio_track_idx=ai,
+                    clip_idx=ci,
+                    bpm_min=float(bpm_min),
+                    bpm_max=float(bpm_max),
+                    hint_bpm=None if hint_bpm is None else float(hint_bpm),
+                    cache=self.player.audio_engine.cache,
+                )
+            except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+                return _err(f"fit_tempo failed: {exc}")
+            applied = False
+            if apply:
+                self.undo_stack.push(self.song, "fit tempo/offset")
+                model.set_song_tempo(self.song, res["estimated_bpm"])
+                self.song.audio_offset_ms = float(res["recommended_offset_ms"])
+                self.player.audio_engine.mark_dirty()
+                self._notify_mutated(
+                    f"FIT {model.format_tempo(self.song.tempo)}BPM OFF:{self.song.audio_offset_ms:+.1f}ms"
+                )
+                applied = True
+            return _ok(op="fit_tempo", applied=applied, **res)
+
+        if action == "gain_auto_list":
+            if audio_track is None:
+                return _err("gain_auto_list requires audio_track (1-based)")
+            ai, at = self._get_audio_track(audio_track)
+            return _ok(
+                op="gain_auto_list",
+                audio_track=ai + 1,
+                gain_automation=self._audio_track_dict(ai, at)["gain_automation"],
+            )
+
+        if action == "gain_auto_add":
+            if audio_track is None:
+                return _err("gain_auto_add requires audio_track (1-based)")
+            ai, at = self._get_audio_track(audio_track)
+            sm = int(start_meas)
+            if sm < 1:
+                return _err("start_meas must be >= 1")
+            em_excl = None
+            if end_meas is not None:
+                em1 = int(end_meas)
+                if em1 < sm:
+                    return _err(f"end_meas ({em1}) must be >= start_meas ({sm})")
+                em_excl = em1  # 1-based inclusive == 0-based exclusive
+            if gain_db is None:
+                return _err("gain_auto_add requires gain_db (-60..+12)")
+            gdb = max(-60.0, min(12.0, float(gain_db)))
+            rsec = 0.15 if ramp_sec is None else max(0.0, float(ramp_sec))
+            reg = model.AudioGainRegion(
+                start_meas=sm - 1,
+                end_meas=em_excl,
+                gain_db=gdb,
+                ramp_sec=rsec,
+                label=str(label or ""),
+            )
+            self.undo_stack.push(self.song, f"gain auto A{ai + 1}")
+            at.gain_automation.append(reg)
+            self.player.audio_engine.mark_dirty()
+            self._notify_mutated(f"A{ai + 1} AUTO+ {gdb:+.1f}dB", refresh_player=False)
+            return _ok(op="gain_auto_add", track=self._audio_track_dict(ai, at))
+
+        if action == "gain_auto_clear":
+            if audio_track is None:
+                return _err("gain_auto_clear requires audio_track (1-based)")
+            ai, at = self._get_audio_track(audio_track)
+            cleared = len(at.gain_automation)
+            self.undo_stack.push(self.song, f"clear gain auto A{ai + 1}")
+            at.gain_automation.clear()
+            self.player.audio_engine.mark_dirty()
+            self._notify_mutated(f"A{ai + 1} AUTO CLR ({cleared})", refresh_player=False)
+            return _ok(op="gain_auto_clear", audio_track=ai + 1, cleared=cleared)
+
+        if action == "suno_rhythm_patch":
+            if audio_track is None:
+                return _err("suno_rhythm_patch requires audio_track (1-based)")
+            ai, at = self._get_audio_track(audio_track)
+            sm0 = (int(start_meas) - 1) if start_meas is not None and int(start_meas) >= 1 else None
+            # When caller leaves default start_meas=1 without specifying it, still honor explicit >=1;
+            # pass None only when mode=='auto_boost' isn't given an explicit override? Wait: default is 1.
+            if int(start_meas) == 1 and mode in ("auto", "auto_boost", "duck") and end_meas is None:
+                sm0 = None
+            rsec = 0.25 if ramp_sec is None else max(0.0, float(ramp_sec))
+            try:
+                res = audio_analysis.analyze_suno_rhythm_patch(
+                    self.song,
+                    ai,
+                    start_meas=sm0,
+                    mode=str(mode or "auto_boost"),
+                    gain_db=None if gain_db is None else float(gain_db),
+                    ramp_sec=rsec,
+                    cache=self.player.audio_engine.cache,
+                )
+            except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+                return _err(f"suno_rhythm_patch failed: {exc}")
+            reg_objs = res.pop("region_objects", [])
+            applied = False
+            if apply:
+                self.undo_stack.push(self.song, f"suno rhythm patch A{ai + 1}")
+                at.gain_automation = list(reg_objs)
+                self.player.audio_engine.mark_dirty()
+                self._notify_mutated(
+                    f"A{ai + 1} SUNO-PATCH ({len(reg_objs)} reg, drop={res['drop_db']:+.1f}dB)",
+                    refresh_player=False,
+                )
+                applied = True
+            return _ok(op="suno_rhythm_patch", applied=applied, **res)
+
+        if action == "compare_takes":
+            if audio_track is None or take_b is None:
+                return _err("compare_takes requires audio_track (take A) and take_b (1-based)")
+            ai, _at_a = self._get_audio_track(audio_track)
+            bi, _at_b = self._get_audio_track(take_b)
+            sm = max(0, int(start_meas) - 1)
+            em = None if end_meas is None else max(sm, int(end_meas) - 1)
+            try:
+                res = audio_analysis.compare_audio_takes(
+                    self.song, ai, bi, start_meas=sm, end_meas=em,
+                    cache=self.player.audio_engine.cache,
+                )
+            except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+                return _err(f"compare_takes failed: {exc}")
+            return _ok(op="compare_takes", **res)
+
+        if action == "comp_takes":
+            if audio_track is None or take_b is None:
+                return _err("comp_takes requires audio_track (take A) and take_b (1-based)")
+            ai, _at_a = self._get_audio_track(audio_track)
+            bi, _at_b = self._get_audio_track(take_b)
+            sm = max(0, int(start_meas) - 1)
+            em = None if end_meas is None else max(sm, int(end_meas) - 1)
+            tgt_idx = None
+            if target_audio_track is not None:
+                tgt_idx, _tat = self._get_audio_track(target_audio_track)
+            try:
+                self.undo_stack.push(self.song, f"comp A{ai + 1}+A{bi + 1}")
+                res = audio_analysis.comp_audio_takes(
+                    self.song, ai, bi,
+                    choices=choices if choices is not None else "auto",
+                    target_audio_track_idx=tgt_idx,
+                    start_meas=sm, end_meas=em,
+                    crossfade_sec=float(crossfade_sec),
+                    mute_sources=bool(mute_sources),
+                    cache=self.player.audio_engine.cache,
+                )
+            except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+                self.undo_stack.undo(self.song)
+                return _err(f"comp_takes failed: {exc}")
+            self.player.audio_engine.mark_dirty()
+            self._notify_mutated(
+                f"COMP A{ai + 1}+A{bi + 1}->A{res['target_audio_track']} ({res['clips_created']}c)",
+                refresh_player=False,
+            )
+            return _ok(op="comp_takes", **res)
+
         return _err(
             f"invalid audio_track_op {op!r} "
             "(expected list|add|import_dir|config|remove|clear|set_offset|"
-            "clip_add|clip_edit|clip_remove|to_midi|import_midi)"
+            "clip_add|clip_edit|clip_remove|to_midi|import_midi|fit_tempo|"
+            "gain_auto_list|gain_auto_add|gain_auto_clear|suno_rhythm_patch|"
+            "compare_takes|comp_takes)"
         )
 
     def audio_render(
         self,
         path: str,
         soundfont: str | None = None,
+        synth_plugin: str | None = None,
+        synth_preset: str | None = None,
         sample_rate: int = 44100,
         gain: float = 0.6,
         normalize: bool = False,
@@ -1837,6 +2362,8 @@ class SessionController:
         try:
             common = dict(
                 soundfont=soundfont,
+                synth_plugin=synth_plugin,
+                synth_preset=synth_preset,
                 sample_rate=sample_rate,
                 gain=gain,
                 gm_translate=bool(self.player.gm_translate),
@@ -1855,6 +2382,306 @@ class SessionController:
             return _err(f"render failed: {exc}")
         return _ok(**res)
 
+    def _mixer_track_dict(self, ti: int, tr: model.Track, peak_db: float | None = None) -> dict[str, Any]:
+        tm = getattr(tr, "mix", None) or model.TrackMix()
+        cc = model.extract_track_initial_cc(tr)
+        return {
+            "track": ti + 1,
+            "name": tr.memo_text(),
+            "midi_ch": 0 if tr.midi_ch < 0 else (tr.ch_no + 1),
+            "muted": bool(tr.muted),
+            "solo": bool(tr.solo),
+            "gain_db": round(float(tm.gain_db), 2),
+            "gain_lin": round(mixer_mod.db_to_lin(float(tm.gain_db)), 5),
+            "pan": round(float(tm.pan), 4),
+            "pan_label": mixer_mod.fmt_pan(float(tm.pan)),
+            "eq": {
+                "low_db": round(float(tm.eq.low_db), 2),
+                "mid_db": round(float(tm.eq.mid_db), 2),
+                "high_db": round(float(tm.eq.high_db), 2),
+            },
+            "reverb_send": tm.reverb_send,
+            "chorus_send": tm.chorus_send,
+            "song_cc": {
+                "cc7": cc["cc7"],
+                "cc7_db": mixer_mod.cc7_to_db(cc["cc7"]),
+                "cc10": cc["cc10"],
+                "cc91": cc["cc91"],
+                "cc93": cc["cc93"],
+            },
+            "peak_db": peak_db,
+        }
+
+    def _mixer_audio_dict(self, ai: int, at: model.AudioTrack, peak_db: float | None = None) -> dict[str, Any]:
+        eq = getattr(at, "eq", None) or model.Eq3Band()
+        return {
+            "audio_track": ai + 1,
+            "name": at.name,
+            "muted": bool(at.muted),
+            "solo": bool(at.solo),
+            "gain_db": round(float(at.gain_db), 2),
+            "gain_lin": round(mixer_mod.db_to_lin(float(at.gain_db)), 5),
+            "pan": round(float(at.pan), 4),
+            "pan_label": mixer_mod.fmt_pan(float(at.pan)),
+            "eq": {
+                "low_db": round(float(eq.low_db), 2),
+                "mid_db": round(float(eq.mid_db), 2),
+                "high_db": round(float(eq.high_db), 2),
+            },
+            "peak_db": peak_db,
+        }
+
+    def _mixer_master_dict(self, peak_lr: tuple[float, float] | None = None) -> dict[str, Any]:
+        mm = getattr(self.song, "master_mix", None) or model.MasterMix()
+        return {
+            "gain_db": round(float(mm.gain_db), 2),
+            "gain_lin": round(mixer_mod.db_to_lin(float(mm.gain_db)), 5),
+            "eq": {
+                "low_db": round(float(mm.eq.low_db), 2),
+                "mid_db": round(float(mm.eq.mid_db), 2),
+                "high_db": round(float(mm.eq.high_db), 2),
+            },
+            "peak_db": (
+                {"left": peak_lr[0], "right": peak_lr[1]}
+                if peak_lr is not None
+                else None
+            ),
+        }
+
+    def _apply_mixer_fields(
+        self,
+        *,
+        target: str,
+        track: int | None = None,
+        audio_track: int | None = None,
+        gain_db: float | None = None,
+        gain_delta_db: float | None = None,
+        pan: float | str | None = None,
+        eq_low_db: float | None = None,
+        eq_mid_db: float | None = None,
+        eq_high_db: float | None = None,
+        reverb_send: int | None = None,
+        chorus_send: int | None = None,
+        muted: bool | None = None,
+        solo: bool | None = None,
+    ) -> dict[str, Any]:
+        tgt = str(target or "midi").strip().lower()
+        if tgt == "midi":
+            if track is None:
+                raise ValueError("target='midi' requires track (1-based)")
+            ti = int(track) - 1
+            if not (0 <= ti < len(self.song.tracks)):
+                raise ValueError(f"track out of range (1..{len(self.song.tracks)}): {track}")
+            tr = self.song.tracks[ti]
+            if gain_db is not None:
+                tr.mix.gain_db = max(-60.0, min(12.0, float(gain_db)))
+            elif gain_delta_db is not None:
+                tr.mix.gain_db = max(-60.0, min(12.0, float(tr.mix.gain_db) + float(gain_delta_db)))
+            if pan is not None:
+                tr.mix.pan = mixer_mod.parse_pan(pan)
+            if eq_low_db is not None:
+                tr.mix.eq.low_db = max(-12.0, min(12.0, float(eq_low_db)))
+            if eq_mid_db is not None:
+                tr.mix.eq.mid_db = max(-12.0, min(12.0, float(eq_mid_db)))
+            if eq_high_db is not None:
+                tr.mix.eq.high_db = max(-12.0, min(12.0, float(eq_high_db)))
+            if reverb_send is not None:
+                rv = int(reverb_send)
+                tr.mix.reverb_send = None if rv < 0 else max(0, min(127, rv))
+            if chorus_send is not None:
+                cv = int(chorus_send)
+                tr.mix.chorus_send = None if cv < 0 else max(0, min(127, cv))
+            if muted is not None:
+                if muted:
+                    tr.mode |= 0x01
+                else:
+                    tr.mode &= ~0x01
+            if solo is not None:
+                tr.solo = bool(solo)
+            return {"target": "midi", "strip": self._mixer_track_dict(ti, tr)}
+
+        if tgt == "audio":
+            if audio_track is None:
+                raise ValueError("target='audio' requires audio_track (1-based)")
+            ai, at = self._get_audio_track(audio_track)
+            if gain_db is not None:
+                at.gain_db = max(-60.0, min(12.0, float(gain_db)))
+            elif gain_delta_db is not None:
+                at.gain_db = max(-60.0, min(12.0, float(at.gain_db) + float(gain_delta_db)))
+            if pan is not None:
+                at.pan = mixer_mod.parse_pan(pan)
+            if eq_low_db is not None:
+                at.eq.low_db = max(-12.0, min(12.0, float(eq_low_db)))
+            if eq_mid_db is not None:
+                at.eq.mid_db = max(-12.0, min(12.0, float(eq_mid_db)))
+            if eq_high_db is not None:
+                at.eq.high_db = max(-12.0, min(12.0, float(eq_high_db)))
+            if muted is not None:
+                at.muted = bool(muted)
+            if solo is not None:
+                at.solo = bool(solo)
+            return {"target": "audio", "strip": self._mixer_audio_dict(ai, at)}
+
+        if tgt == "master":
+            mm = self.song.master_mix
+            if gain_db is not None:
+                mm.gain_db = max(-60.0, min(12.0, float(gain_db)))
+            elif gain_delta_db is not None:
+                mm.gain_db = max(-60.0, min(12.0, float(mm.gain_db) + float(gain_delta_db)))
+            if eq_low_db is not None:
+                mm.eq.low_db = max(-12.0, min(12.0, float(eq_low_db)))
+            if eq_mid_db is not None:
+                mm.eq.mid_db = max(-12.0, min(12.0, float(eq_mid_db)))
+            if eq_high_db is not None:
+                mm.eq.high_db = max(-12.0, min(12.0, float(eq_high_db)))
+            return {"target": "master", "strip": self._mixer_master_dict()}
+
+        raise ValueError(f"invalid target {target!r} (expected 'midi'|'audio'|'master')")
+
+    def mixer_op(
+        self,
+        op: str = "list",
+        target: str = "midi",
+        track: int | None = None,
+        audio_track: int | None = None,
+        gain_db: float | None = None,
+        gain_delta_db: float | None = None,
+        pan: float | str | None = None,
+        eq_low_db: float | None = None,
+        eq_mid_db: float | None = None,
+        eq_high_db: float | None = None,
+        reverb_send: int | None = None,
+        chorus_send: int | None = None,
+        muted: bool | None = None,
+        solo: bool | None = None,
+        items: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Read or modify per-track / audio-track / master mixer settings (sidecar, Undo-able)."""
+        action = str(op or "list").strip().lower()
+        if action == "list":
+            meters = self.player.audio_engine.get_meters()
+            return _ok(
+                op="list",
+                audio_return=bool(self.player.has_audio_return()),
+                measured_meters=bool(meters.get("measured", False)),
+                tracks=[
+                    self._mixer_track_dict(ti, tr, meters["midi"].get(ti))
+                    for ti, tr in enumerate(self.song.tracks)
+                ],
+                audio_tracks=[
+                    self._mixer_audio_dict(ai, at, meters["audio"].get(ai))
+                    for ai, at in enumerate(self.song.audio_tracks)
+                ],
+                master=self._mixer_master_dict(meters.get("master")),
+            )
+
+        if action == "set":
+            self.undo_stack.push(self.song, f"mixer set {target}")
+            try:
+                res = self._apply_mixer_fields(
+                    target=target,
+                    track=track,
+                    audio_track=audio_track,
+                    gain_db=gain_db,
+                    gain_delta_db=gain_delta_db,
+                    pan=pan,
+                    eq_low_db=eq_low_db,
+                    eq_mid_db=eq_mid_db,
+                    eq_high_db=eq_high_db,
+                    reverb_send=reverb_send,
+                    chorus_send=chorus_send,
+                    muted=muted,
+                    solo=solo,
+                )
+            except (ValueError, TypeError) as exc:
+                self.undo_stack.undo(self.song)
+                return _err(str(exc))
+            if self.player.state == "playing":
+                self.player.sync_mute_solo()
+            self._notify_mutated("MIXER updated", refresh_player=False)
+            return _ok(op="set", **res)
+
+        if action == "batch_set":
+            if not isinstance(items, list) or not items:
+                return _err("batch_set requires non-empty items list")
+            self.undo_stack.push(self.song, f"mixer batch ({len(items)})")
+            updated: list[dict[str, Any]] = []
+            try:
+                for it in items:
+                    if not isinstance(it, dict):
+                        raise ValueError("each batch_set item must be an object")
+                    updated.append(
+                        self._apply_mixer_fields(
+                            target=it.get("target", "midi"),
+                            track=it.get("track"),
+                            audio_track=it.get("audio_track"),
+                            gain_db=it.get("gain_db"),
+                            gain_delta_db=it.get("gain_delta_db"),
+                            pan=it.get("pan"),
+                            eq_low_db=it.get("eq_low_db"),
+                            eq_mid_db=it.get("eq_mid_db"),
+                            eq_high_db=it.get("eq_high_db"),
+                            reverb_send=it.get("reverb_send"),
+                            chorus_send=it.get("chorus_send"),
+                            muted=it.get("muted"),
+                            solo=it.get("solo"),
+                        )
+                    )
+            except (ValueError, TypeError) as exc:
+                self.undo_stack.undo(self.song)
+                return _err(str(exc))
+            if self.player.state == "playing":
+                self.player.sync_mute_solo()
+            self._notify_mutated(f"MIXER batch ({len(updated)})", refresh_player=False)
+            return _ok(op="batch_set", updated=updated)
+
+        if action == "reset":
+            tgt = str(target or "midi").strip().lower()
+            self.undo_stack.push(self.song, f"mixer reset {tgt}")
+            if tgt == "all":
+                for tr in self.song.tracks:
+                    tr.mix = model.TrackMix()
+                for at in self.song.audio_tracks:
+                    at.gain_db = 0.0
+                    at.pan = 0.0
+                    at.eq = model.Eq3Band()
+                self.song.master_mix = model.MasterMix()
+                self._notify_mutated("MIXER reset all", refresh_player=False)
+                return _ok(op="reset", target="all")
+            if tgt == "master":
+                self.song.master_mix = model.MasterMix()
+                self._notify_mutated("MIXER reset master", refresh_player=False)
+                return _ok(op="reset", target="master", strip=self._mixer_master_dict())
+            if tgt == "midi":
+                if track is None:
+                    self.undo_stack.undo(self.song)
+                    return _err("target='midi' reset requires track (1-based)")
+                ti = int(track) - 1
+                if not (0 <= ti < len(self.song.tracks)):
+                    self.undo_stack.undo(self.song)
+                    return _err(f"track out of range (1..{len(self.song.tracks)}): {track}")
+                self.song.tracks[ti].mix = model.TrackMix()
+                self._notify_mutated(f"MIXER reset TRK{ti + 1}", refresh_player=False)
+                return _ok(op="reset", target="midi", strip=self._mixer_track_dict(ti, self.song.tracks[ti]))
+            if tgt == "audio":
+                if audio_track is None:
+                    self.undo_stack.undo(self.song)
+                    return _err("target='audio' reset requires audio_track (1-based)")
+                try:
+                    ai, at = self._get_audio_track(audio_track)
+                except ValueError as exc:
+                    self.undo_stack.undo(self.song)
+                    return _err(str(exc))
+                at.gain_db = 0.0
+                at.pan = 0.0
+                at.eq = model.Eq3Band()
+                self._notify_mutated(f"MIXER reset A{ai + 1}", refresh_player=False)
+                return _ok(op="reset", target="audio", strip=self._mixer_audio_dict(ai, at))
+            self.undo_stack.undo(self.song)
+            return _err(f"invalid reset target {target!r} (expected 'midi'|'audio'|'master'|'all')")
+
+        return _err(f"invalid mixer_op {op!r} (expected 'list'|'set'|'batch_set'|'reset')")
+
     # -- Unified dispatcher (used by IPC server & tests) ------------------
     _METHODS = frozenset({
         "song_new", "song_load", "song_save", "song_info", "song_config", "song_history",
@@ -1863,7 +2690,7 @@ class SessionController:
         "event_insert", "event_edit", "event_delete", "transform",
         "rhythm_matrix", "rcm_table",
         "player_transport", "player_config", "theory_analyze",
-        "audio_track_op", "audio_render",
+        "audio_track_op", "audio_render", "mixer_op",
     })
 
     def dispatch(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -22,7 +22,9 @@ total tick counts agree with the SMF files it produces (DESIGN.md §9).
 
 from __future__ import annotations
 
+import copy
 import math
+import re
 from dataclasses import dataclass, field
 
 # ---------------------------------------------------------------------------
@@ -135,24 +137,185 @@ def parse_key_name(text: str) -> int:
     raise ValueError(f"unknown key signature: {text!r}")
 
 
+INTERNAL_TIME_BASE = 480
+
+
+def format_tempo(bpm: float) -> str:
+    """Format BPM cleanly: '120' for integers, '117.5' / '117.55' for floats."""
+    val = float(bpm)
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.3f}".rstrip("0").rstrip(".")
+
+
+def set_song_tempo(song: Song, bpm: float) -> float:
+    """Set song tempo (rounded to 3 decimal places) and keep smf_tempo_events in sync."""
+    new_bpm = round(float(bpm), 3)
+    new_upb = 60_000_000.0 / new_bpm
+    if song.smf_tempo_events:
+        if len(song.smf_tempo_events) == 1:
+            t0, _old_upb = song.smf_tempo_events[0]
+            song.smf_tempo_events = [(t0, new_upb)]
+        else:
+            old_upb = float(song.smf_tempo_events[0][1])
+            if old_upb > 0:
+                ratio = new_upb / old_upb
+                song.smf_tempo_events = [
+                    (t, float(upb) * ratio) for t, upb in song.smf_tempo_events
+                ]
+    song.tempo = new_bpm
+    return new_bpm
+
+
+def rescale_song_time_base(
+    song: Song,
+    target_tb: int = INTERNAL_TIME_BASE,
+    *,
+    warn: bool = True,
+) -> dict:
+    """Rescale all tick coordinates in `song` to `target_tb`.
+
+    Integer upscales (e.g. 48 -> 480) are exact and lossless.
+    Non-integer ratios (e.g. 72 -> 480, or legacy 480 -> 48) use cumulative
+    measure-tick rounding so every measure keeps exact ΣST without drift.
+    """
+    old_tb = max(1, int(song.time_base))
+    new_tb = max(1, int(target_tb))
+    if old_tb == new_tb:
+        if new_tb > 48:
+            song.is_g = True
+        return {
+            "scaled": False,
+            "old_tb": old_tb,
+            "new_tb": new_tb,
+            "lossy": False,
+            "lossy_events": 0,
+        }
+
+    is_int_upscale = (new_tb % old_tb == 0)
+    factor = (new_tb // old_tb) if is_int_upscale else None
+    lossy_events = 0
+
+    for track in song.tracks:
+        if is_int_upscale:
+            assert factor is not None
+            track.st_shift = int(track.st_shift) * factor
+            new_measures = []
+            for measure in track.measures:
+                new_m = []
+                for ev in measure:
+                    cmd = ev[0]
+                    if cmd < 0x80 and len(ev) >= 4:
+                        new_m.append((cmd, ev[1] * factor, ev[2] * factor, ev[3]))
+                    elif len(ev) > 1 and effective_st(ev) == ev[1]:
+                        new_m.append((cmd, ev[1] * factor) + ev[2:])
+                    else:
+                        new_m.append(tuple(ev))
+                new_measures.append(new_m)
+            track.measures = new_measures
+        else:
+            if (int(track.st_shift) * new_tb) % old_tb != 0:
+                lossy_events += 1
+            track.st_shift = int(round(int(track.st_shift) * new_tb / old_tb))
+            new_measures = []
+            for measure in track.measures:
+                if not measure:
+                    new_measures.append([])
+                    continue
+                pos_old = []
+                cur = 0
+                for ev in measure:
+                    pos_old.append(cur)
+                    cur += effective_st(ev)
+                total_old = cur
+                if (total_old * new_tb) % old_tb != 0:
+                    lossy_events += 1
+                pos_new = [int(round(p * new_tb / old_tb)) for p in pos_old]
+                end_new = int(round(total_old * new_tb / old_tb))
+
+                new_m = []
+                n = len(measure)
+                for i, ev in enumerate(measure):
+                    cmd = ev[0]
+                    nxt_p = pos_new[i + 1] if i + 1 < n else end_new
+                    st_new = max(0, nxt_p - pos_new[i])
+                    has_st = len(ev) > 1 and effective_st(ev) == ev[1]
+                    if has_st and (ev[1] * new_tb) % old_tb != 0:
+                        lossy_events += 1
+                    elif has_st and (pos_old[i] * new_tb) % old_tb != 0:
+                        lossy_events += 1
+
+                    if cmd < 0x80 and len(ev) >= 4:
+                        gt_old = ev[2]
+                        if gt_old > 0 and (gt_old * new_tb) % old_tb != 0:
+                            lossy_events += 1
+                        gt_new = (
+                            max(1, int(round(gt_old * new_tb / old_tb)))
+                            if gt_old > 0
+                            else 0
+                        )
+                        new_m.append((cmd, st_new, gt_new, ev[3]))
+                    elif has_st:
+                        new_m.append((cmd, st_new) + ev[2:])
+                    else:
+                        new_m.append(tuple(ev))
+                new_measures.append(new_m)
+            track.measures = new_measures
+        rebuild_extracted(track)
+
+    if song.smf_tempo_events:
+        song.smf_tempo_events = [
+            (int(round(t * new_tb / old_tb)), float(upb))
+            for t, upb in song.smf_tempo_events
+        ]
+
+    for at in song.audio_tracks:
+        for clip in at.clips:
+            if clip.start_tick:
+                if not is_int_upscale and (int(clip.start_tick) * new_tb) % old_tb != 0:
+                    lossy_events += 1
+                clip.start_tick = int(round(int(clip.start_tick) * new_tb / old_tb))
+
+    song.time_base = new_tb
+    if new_tb > 48:
+        song.is_g = True
+
+    if warn and lossy_events > 0:
+        song.warnings.append(
+            f"Time base rescaled TB{old_tb} -> TB{new_tb} with cumulative rounding ({lossy_events} event/tick value(s))"
+        )
+
+    return {
+        "scaled": True,
+        "old_tb": old_tb,
+        "new_tb": new_tb,
+        "lossy": lossy_events > 0,
+        "lossy_events": lossy_events,
+    }
+
+
 def nominal_measure_ticks(song: Song) -> int:
     """Nominal measure length in ticks from time_base and time signature."""
     return max(1, song.beat_n * song.time_base * 4 // max(1, song.beat_d))
 
 
-def new_song(title: str = "UNTITLED", tracks: int = 18, time_base: int = 48,
-             tempo: int = 120, beat_n: int = 4, beat_d: int = 4,
+def new_song(title: str = "UNTITLED", tracks: int = 18,
+             time_base: int = INTERNAL_TIME_BASE,
+             tempo: float = 120.0, beat_n: int = 4, beat_d: int = 4,
              key: int = 0) -> Song:
     """Create a blank Song ready for step entry (Phase 5a)."""
+    tb = int(time_base)
     song = Song(
         title=title.encode("cp932", errors="replace")[:64],
         memo_lines=[b"" for _ in range(12)],
-        time_base=time_base,
-        tempo=tempo,
+        time_base=tb,
+        source_time_base=tb,
+        tempo=float(tempo),
         beat_n=beat_n,
         beat_d=beat_d,
         key=key,
         play_bias=0,
+        is_g=True,
         user_sysex=[(b"", b"") for _ in range(8)],
         rhythm_assigns=[{"name": b"", "note_no": 0, "gate_time": 0}
                         for _ in range(32)],
@@ -177,6 +340,84 @@ class RcmError(Exception):
 # Data model
 # ---------------------------------------------------------------------------
 @dataclass
+class Eq3Band:
+    low_db: float = 0.0
+    mid_db: float = 0.0
+    high_db: float = 0.0
+
+    def is_flat(self) -> bool:
+        return (
+            abs(float(self.low_db)) < 1e-4
+            and abs(float(self.mid_db)) < 1e-4
+            and abs(float(self.high_db)) < 1e-4
+        )
+
+    def clone(self) -> "Eq3Band":
+        return Eq3Band(
+            low_db=float(self.low_db),
+            mid_db=float(self.mid_db),
+            high_db=float(self.high_db),
+        )
+
+    def clamp(self) -> None:
+        self.low_db = max(-12.0, min(12.0, float(self.low_db)))
+        self.mid_db = max(-12.0, min(12.0, float(self.mid_db)))
+        self.high_db = max(-12.0, min(12.0, float(self.high_db)))
+
+
+@dataclass
+class TrackMix:
+    gain_db: float = 0.0               # post-synth trim (-60..+12 dB)
+    pan: float = 0.0                   # -1.0 (L) .. 0.0 (C) .. +1.0 (R)
+    eq: Eq3Band = field(default_factory=Eq3Band)
+    reverb_send: int | None = None     # None = inherit song CC91, else 0..127
+    chorus_send: int | None = None     # None = inherit song CC93, else 0..127
+
+    def is_default(self) -> bool:
+        return (
+            abs(float(self.gain_db)) < 1e-4
+            and abs(float(self.pan)) < 1e-4
+            and self.eq.is_flat()
+            and self.reverb_send is None
+            and self.chorus_send is None
+        )
+
+    def clone(self) -> "TrackMix":
+        return TrackMix(
+            gain_db=float(self.gain_db),
+            pan=float(self.pan),
+            eq=self.eq.clone(),
+            reverb_send=None if self.reverb_send is None else int(self.reverb_send),
+            chorus_send=None if self.chorus_send is None else int(self.chorus_send),
+        )
+
+    def clamp(self) -> None:
+        self.gain_db = max(-60.0, min(12.0, float(self.gain_db)))
+        self.pan = max(-1.0, min(1.0, float(self.pan)))
+        self.eq.clamp()
+        if self.reverb_send is not None:
+            self.reverb_send = max(0, min(127, int(self.reverb_send)))
+        if self.chorus_send is not None:
+            self.chorus_send = max(0, min(127, int(self.chorus_send)))
+
+
+@dataclass
+class MasterMix:
+    gain_db: float = 0.0               # master gain (-60..+12 dB)
+    eq: Eq3Band = field(default_factory=Eq3Band)
+
+    def is_default(self) -> bool:
+        return abs(float(self.gain_db)) < 1e-4 and self.eq.is_flat()
+
+    def clone(self) -> "MasterMix":
+        return MasterMix(gain_db=float(self.gain_db), eq=self.eq.clone())
+
+    def clamp(self) -> None:
+        self.gain_db = max(-60.0, min(12.0, float(self.gain_db)))
+        self.eq.clamp()
+
+
+@dataclass
 class Track:
     track_no: int = 0
     track_type: int = 0
@@ -190,6 +431,7 @@ class Track:
     raw_events: list = field(default_factory=list)        # native records
     extracted_events: list = field(default_factory=list)  # after extraction
     measures: list = field(default_factory=list)          # split extracted
+    mix: TrackMix = field(default_factory=TrackMix)       # sidecar mixer state
 
     @property
     def ch_no(self) -> int:
@@ -208,6 +450,22 @@ class Track:
 
     def measure_count(self) -> int:
         return len(self.measures)
+
+
+@dataclass
+class SectionMarker:
+    meas: int = 0                      # 0-based measure index
+    name: str = ""                     # e.g. "Intro", "Verse 1", "Chorus"
+    lyrics: str = ""                   # optional Suno lyrics text
+
+
+@dataclass
+class AudioGainRegion:
+    start_meas: int = 0                # 0-based inclusive start measure
+    end_meas: int | None = None        # 0-based exclusive end measure (None = EOF)
+    gain_db: float = 0.0               # -60..+12 dB
+    ramp_sec: float = 0.15             # linear fade edge (sec >= 0)
+    label: str = ""                    # optional note e.g. "Suno late rhythm patch"
 
 
 @dataclass
@@ -231,6 +489,8 @@ class AudioTrack:
     gain_db: float = 0.0               # track gain (-60..+12 dB)
     pan: float = 0.0                   # -1.0 (L) .. 0.0 (C) .. +1.0 (R)
     clips: list[AudioClip] = field(default_factory=list)
+    gain_automation: list[AudioGainRegion] = field(default_factory=list)
+    eq: Eq3Band = field(default_factory=Eq3Band)
 
 
 def _clone_audio_track(at: AudioTrack) -> AudioTrack:
@@ -254,21 +514,36 @@ def _clone_audio_track(at: AudioTrack) -> AudioTrack:
             )
             for c in at.clips
         ],
+        gain_automation=[
+            AudioGainRegion(
+                start_meas=int(r.start_meas),
+                end_meas=None if r.end_meas is None else int(r.end_meas),
+                gain_db=float(r.gain_db),
+                ramp_sec=float(r.ramp_sec),
+                label=str(r.label),
+            )
+            for r in at.gain_automation
+        ],
+        eq=at.eq.clone(),
     )
+
+
+def _clone_section_marker(s: SectionMarker) -> SectionMarker:
+    return SectionMarker(meas=int(s.meas), name=str(s.name), lyrics=str(s.lyrics))
 
 
 @dataclass
 class Song:
     title: bytes = b""
     memo_lines: list = field(default_factory=list)
-    time_base: int = 48
-    tempo: int = 120             # BPM
+    time_base: int = INTERNAL_TIME_BASE
+    tempo: float = 120.0         # BPM
     beat_n: int = 4
     beat_d: int = 4
     key: int = 0
     play_bias: int = 0
     is_f: bool = False           # RCP F-series (36 tracks / signed ST+)
-    is_g: bool = False           # G36 format
+    is_g: bool = True            # G36 format
     tracks: list = field(default_factory=list)
     user_sysex: list = field(default_factory=list)   # [(memo bytes, data bytes)] x8
     rhythm_assigns: list = field(default_factory=list)
@@ -282,6 +557,13 @@ class Song:
     # each GSD part patch (file offset 0x42 in the part block, stored
     # as 64 + semitones).  GS songs carry no RPN bend range, so this
     # is the only source of their intended bend width.
+    gsd_part_params: dict = field(default_factory=dict)
+    # Full GSD per-part patch parameters {channel: {bank_msb, program,
+    # volume, pan, chorus, reverb, bend}}.  FluidSynth ignores bulk .GSD
+    # SysEx dumps, so mixer/render/player materialize these as MIDI events.
+    cm6_part_params: dict = field(default_factory=dict)
+    # CM6/MTD per-part patch parameters {channel: {grp, num, program,
+    # bend, reverb_on, level, pan}} from SystemArea + PatchTempArea.
     smf_tempo_events: list = field(default_factory=list)  # for SMF imports
     audio_tracks: list[AudioTrack] = field(default_factory=list)
     audio_offset_ms: float = 0.0     # global audio alignment offset (e.g. Suno stems)
@@ -289,6 +571,11 @@ class Song:
     warnings: list = field(default_factory=list)
     source_path: str = ""
     source_format: str = "rcp"   # "rcp" | "g36" | "smf"
+    source_time_base: int = INTERNAL_TIME_BASE
+    sidecar_extras: dict = field(default_factory=dict)  # unknown/reserved sidecar keys
+    a2m_links: dict = field(default_factory=dict)       # {midi_track_idx: audio_track_idx}
+    sections: list[SectionMarker] = field(default_factory=list)  # sorted by 0-based meas
+    master_mix: MasterMix = field(default_factory=MasterMix)     # sidecar master bus mix
 
     def title_text(self) -> str:
         return self.title.decode("cp932", errors="replace").strip()
@@ -375,7 +662,7 @@ def split_measures(extracted_events) -> list:
 # ---------------------------------------------------------------------------
 def field_limit(song: Song) -> int:
     """Largest ST/GT value an event field can hold in this song's format."""
-    return 0xFFFF if song.is_g else 0xFF
+    return 0xFFFF if (song.is_g or song.time_base > 48) else 0xFF
 
 
 def _clamp(value, lo, hi) -> int:
@@ -598,7 +885,10 @@ class UndoStack:
         return {
             "title": song.title,
             "time_base": song.time_base,
-            "tempo": song.tempo,
+            "source_time_base": song.source_time_base,
+            "is_g": song.is_g,
+            "tempo": float(song.tempo),
+            "smf_tempo_events": list(song.smf_tempo_events),
             "beat_n": song.beat_n,
             "beat_d": song.beat_d,
             "key": song.key,
@@ -607,19 +897,29 @@ class UndoStack:
             "user_sysex": list(song.user_sysex),
             "tracks": [
                 (t.midi_ch, t.key_shift, t.st_shift, t.mode, t.solo, t.memo,
-                 [list(m) for m in t.measures])
+                 [list(m) for m in t.measures], t.mix.clone())
                 for t in song.tracks
             ],
             "audio_offset_ms": float(song.audio_offset_ms),
             "audio_latency_ms": float(song.audio_latency_ms),
             "audio_tracks": [_clone_audio_track(a) for a in song.audio_tracks],
+            "a2m_links": dict(song.a2m_links),
+            "sections": [_clone_section_marker(s) for s in song.sections],
+            "sidecar_extras": copy.deepcopy(song.sidecar_extras),
+            "master_mix": song.master_mix.clone(),
         }
 
     @staticmethod
     def _restore(song: Song, snap: dict):
         song.title = snap["title"]
         song.time_base = snap["time_base"]
-        song.tempo = snap["tempo"]
+        if "source_time_base" in snap:
+            song.source_time_base = snap["source_time_base"]
+        if "is_g" in snap:
+            song.is_g = snap["is_g"]
+        song.tempo = float(snap["tempo"])
+        if "smf_tempo_events" in snap:
+            song.smf_tempo_events = list(snap["smf_tempo_events"])
         song.beat_n = snap["beat_n"]
         song.beat_d = snap["beat_d"]
         song.key = snap["key"]
@@ -634,6 +934,14 @@ class UndoStack:
             song.audio_latency_ms = float(snap["audio_latency_ms"])
         if "audio_tracks" in snap:
             song.audio_tracks = [_clone_audio_track(a) for a in snap["audio_tracks"]]
+        if "a2m_links" in snap:
+            song.a2m_links = dict(snap["a2m_links"])
+        if "sections" in snap:
+            song.sections = [_clone_section_marker(s) for s in snap["sections"]]
+        if "sidecar_extras" in snap:
+            song.sidecar_extras = copy.deepcopy(snap["sidecar_extras"])
+        if "master_mix" in snap:
+            song.master_mix = snap["master_mix"].clone()
         snap_tracks = snap["tracks"]
         while len(song.tracks) < len(snap_tracks):
             nt = Track(track_no=len(song.tracks), midi_ch=-1, measures=[[]])
@@ -641,8 +949,12 @@ class UndoStack:
             song.tracks.append(nt)
         if len(song.tracks) > len(snap_tracks):
             del song.tracks[len(snap_tracks):]
-        for t, (ch, ks, st, mode, solo, memo, measures) in zip(
-                song.tracks, snap_tracks):
+        for t, item in zip(song.tracks, snap_tracks):
+            if len(item) >= 8:
+                ch, ks, st, mode, solo, memo, measures, mix = item[:8]
+                t.mix = mix.clone()
+            else:
+                ch, ks, st, mode, solo, memo, measures = item[:7]
             t.midi_ch = ch
             t.key_shift = ks
             t.st_shift = st
@@ -902,6 +1214,391 @@ def transform_quantize(song: Song, track: Track, mi: int, lo: int, hi: int,
     return changed
 
 
+# ---------------------------------------------------------------------------
+# Phase 4 Cleanup Transforms (ΣST invariant) & Phase 5 A/B Preview
+# ---------------------------------------------------------------------------
+def _is_sounding_note(ev: tuple) -> bool:
+    return ev[0] < 0x80 and len(ev) >= 4 and ev[2] > 0 and ev[3] > 0
+
+
+def transform_scale_filter(
+    song: Song,
+    track: Track,
+    mi: int,
+    lo: int,
+    hi: int,
+    key_sig: str | None = None,
+    mode: str = "remove",
+) -> dict:
+    """Remove or snap out-of-scale sounding notes in [lo..hi], keeping ΣST invariant."""
+    from . import theory
+
+    if track.ch_no == 9:  # Drum channel guard
+        return {"changed": 0, "removed": 0, "snapped": 0, "skipped_drums": True}
+    measure = track.measures[mi]
+    rng = _norm_range(measure, lo, hi)
+    if rng is None:
+        return {"changed": 0, "removed": 0, "snapped": 0, "skipped_drums": False}
+    a, b = rng
+    act = str(mode or "remove").strip().lower()
+    if act not in ("remove", "snap"):
+        raise ValueError(f"invalid scale filter mode {mode!r} (expected remove|snap)")
+    ks = key_sig if key_sig is not None else key_name(song.key)
+
+    positions: list[int] = []
+    pos = 0
+    for ev in measure:
+        positions.append(pos)
+        pos += effective_st(ev)
+
+    to_delete: list[int] = []
+    snapped = 0
+    existing_at_pos: set[tuple[int, int]] = set()
+    if act == "snap":
+        for idx, ev in enumerate(measure):
+            if _is_sounding_note(ev):
+                existing_at_pos.add((positions[idx], int(ev[0])))
+
+    for i in range(a, b + 1):
+        ev = measure[i]
+        if not _is_sounding_note(ev):
+            continue
+        pitch = int(ev[0])
+        if theory.is_in_scale(pitch, ks):
+            continue
+        if act == "remove":
+            to_delete.append(i)
+        else:
+            np = theory.nearest_scale_pitch(pitch, ks)
+            old_key = (positions[i], pitch)
+            new_key = (positions[i], np)
+            if new_key in existing_at_pos and new_key != old_key:
+                existing_at_pos.discard(old_key)
+                to_delete.append(i)
+            else:
+                existing_at_pos.discard(old_key)
+                existing_at_pos.add(new_key)
+                measure[i] = (np, ev[1], ev[2], ev[3])
+                snapped += 1
+
+    for i in sorted(to_delete, reverse=True):
+        delete_event(song, track, mi, i)
+    removed = len(to_delete)
+    return {
+        "changed": removed + snapped,
+        "removed": removed,
+        "snapped": snapped,
+        "skipped_drums": False,
+    }
+
+
+def transform_merge_splits(
+    song: Song,
+    track: Track,
+    mi: int,
+    lo: int,
+    hi: int,
+    max_gap_ticks: int,
+) -> dict:
+    """Merge consecutive same-pitch split fragments within `max_gap_ticks`."""
+    measure = track.measures[mi]
+    rng = _norm_range(measure, lo, hi)
+    if rng is None:
+        return {"changed": 0, "merged": 0}
+    a, b = rng
+    limit = field_limit(song)
+    gap_lim = max(0, int(max_gap_ticks))
+
+    positions: list[int] = []
+    pos = 0
+    for ev in measure:
+        positions.append(pos)
+        pos += effective_st(ev)
+
+    # Track last kept note per pitch inside [a..b]: pitch -> (idx, start_pos, end_pos, vel)
+    last_by_pitch: dict[int, list[int]] = {}
+    to_delete: list[int] = []
+    for i in range(a, b + 1):
+        ev = measure[i]
+        if not _is_sounding_note(ev):
+            continue
+        p = int(ev[0])
+        st_pos = positions[i]
+        gt = int(ev[2])
+        end_pos = st_pos + gt
+        vel = int(ev[3])
+        prev = last_by_pitch.get(p)
+        if prev is not None and (st_pos - prev[2]) <= gap_lim:
+            p_idx, p_start, p_end, p_vel = prev
+            new_end = max(p_end, end_pos)
+            new_gt = _clamp(max(1, new_end - p_start), 1, limit)
+            new_vel = max(p_vel, vel)
+            pev = measure[p_idx]
+            measure[p_idx] = (pev[0], pev[1], new_gt, new_vel)
+            prev[2] = p_start + new_gt
+            prev[3] = new_vel
+            to_delete.append(i)
+        else:
+            last_by_pitch[p] = [i, st_pos, end_pos, vel]
+
+    for i in sorted(to_delete, reverse=True):
+        delete_event(song, track, mi, i)
+    merged = len(to_delete)
+    return {"changed": merged, "merged": merged}
+
+
+def transform_min_duration(
+    song: Song,
+    track: Track,
+    mi: int,
+    lo: int,
+    hi: int,
+    min_gt: int,
+    mode: str = "remove",
+) -> dict:
+    """Remove or extend sounding notes whose GT < `min_gt`, keeping ΣST invariant."""
+    measure = track.measures[mi]
+    rng = _norm_range(measure, lo, hi)
+    if rng is None or int(min_gt) <= 1:
+        return {"changed": 0, "removed": 0, "extended": 0}
+    a, b = rng
+    thr = int(min_gt)
+    limit = field_limit(song)
+    act = str(mode or "remove").strip().lower()
+    if act not in ("remove", "extend"):
+        raise ValueError(f"invalid min_duration mode {mode!r} (expected remove|extend)")
+
+    to_delete: list[int] = []
+    extended = 0
+    for i in range(a, b + 1):
+        ev = measure[i]
+        if not _is_sounding_note(ev):
+            continue
+        if int(ev[2]) < thr:
+            if act == "remove":
+                to_delete.append(i)
+            else:
+                measure[i] = (ev[0], ev[1], _clamp(thr, 1, limit), ev[3])
+                extended += 1
+
+    for i in sorted(to_delete, reverse=True):
+        delete_event(song, track, mi, i)
+    removed = len(to_delete)
+    return {"changed": removed + extended, "removed": removed, "extended": extended}
+
+
+def cleanup_track(
+    song: Song,
+    track: Track,
+    *,
+    start_meas: int = 0,
+    end_meas: int | None = None,
+    key_sig: str | None = None,
+    scale_mode: str = "remove",
+    merge_gap_ticks: int | None = None,
+    min_gt: int | None = None,
+    min_mode: str = "remove",
+    dry_run: bool = False,
+) -> dict:
+    """Batch-clean transcribed MIDI notes across measures, keeping ΣST invariant."""
+    n_meas = len(track.measures)
+    if n_meas == 0:
+        return {
+            "notes_before": 0, "notes_after": 0, "merged_splits": 0,
+            "removed_out_of_scale": 0, "snapped_out_of_scale": 0,
+            "removed_short": 0, "extended_short": 0,
+            "skipped_drums": track.ch_no == 9,
+            "key": key_sig if key_sig is not None else key_name(song.key),
+            "dry_run": bool(dry_run),
+        }
+    a = max(0, min(int(start_meas), n_meas - 1))
+    b = (n_meas - 1) if end_meas is None else max(a, min(int(end_meas), n_meas - 1))
+    ks = key_sig if key_sig is not None else key_name(song.key)
+    gap = max(1, song.time_base // 8) if merge_gap_ticks is None else int(merge_gap_ticks)
+    s_mode = str(scale_mode or "remove").strip().lower()
+    if s_mode not in ("none", "remove", "snap"):
+        raise ValueError(f"invalid scale_mode {scale_mode!r} (expected none|remove|snap)")
+
+    target = (
+        Track(
+            track_no=track.track_no,
+            track_type=track.track_type,
+            midi_ch=track.midi_ch,
+            key_shift=track.key_shift,
+            st_shift=track.st_shift,
+            mode=track.mode,
+            solo=track.solo,
+            memo=track.memo,
+            measures=[list(m) for m in track.measures],
+        )
+        if dry_run else track
+    )
+
+    notes_before = sum(
+        1 for mi in range(a, b + 1) for ev in target.measures[mi] if _is_sounding_note(ev)
+    )
+    merged = 0
+    rem_oos = 0
+    snap_oos = 0
+    rem_short = 0
+    ext_short = 0
+    skipped_drums = False
+
+    for mi in range(a, b + 1):
+        m = target.measures[mi]
+        if not m:
+            continue
+        if gap >= 0:
+            rm = transform_merge_splits(song, target, mi, 0, len(target.measures[mi]) - 1, gap)
+            merged += rm["merged"]
+        if s_mode in ("remove", "snap") and target.measures[mi]:
+            rs = transform_scale_filter(song, target, mi, 0, len(target.measures[mi]) - 1, ks, mode=s_mode)
+            rem_oos += rs["removed"]
+            snap_oos += rs["snapped"]
+            if rs["skipped_drums"]:
+                skipped_drums = True
+        if min_gt is not None and int(min_gt) > 1 and target.measures[mi]:
+            rl = transform_min_duration(
+                song, target, mi, 0, len(target.measures[mi]) - 1, int(min_gt), mode=min_mode
+            )
+            rem_short += rl["removed"]
+            ext_short += rl["extended"]
+
+    if not dry_run:
+        rebuild_extracted(target)
+
+    notes_after = sum(
+        1 for mi in range(a, b + 1) for ev in target.measures[mi] if _is_sounding_note(ev)
+    )
+    return {
+        "notes_before": notes_before,
+        "notes_after": notes_after,
+        "merged_splits": merged,
+        "removed_out_of_scale": rem_oos,
+        "snapped_out_of_scale": snap_oos,
+        "removed_short": rem_short,
+        "extended_short": ext_short,
+        "skipped_drums": skipped_drums,
+        "key": ks,
+        "dry_run": bool(dry_run),
+        "start_meas": a + 1,
+        "end_meas": b + 1,
+    }
+
+
+class AbPreview:
+    """Non-destructive A/B solo toggle between an AudioTrack and a MIDI Track."""
+
+    def __init__(self):
+        self.active: bool = False
+        self.mode: str = "off"  # "off" | "audio" | "midi" | "both"
+        self.audio_idx: int | None = None
+        self.midi_idx: int | None = None
+        self._midi_snap: list[tuple[int, bool]] | None = None
+        self._audio_snap: list[tuple[bool, bool]] | None = None
+
+    def reset(self) -> None:
+        self.active = False
+        self.mode = "off"
+        self.audio_idx = None
+        self.midi_idx = None
+        self._midi_snap = None
+        self._audio_snap = None
+
+    def status_dict(self) -> dict:
+        return {
+            "active": self.active,
+            "mode": self.mode,
+            "audio_track": (self.audio_idx + 1) if self.audio_idx is not None else None,
+            "track": (self.midi_idx + 1) if self.midi_idx is not None else None,
+        }
+
+    @staticmethod
+    def resolve_pair(
+        song: Song,
+        *,
+        midi_idx: int | None = None,
+        audio_idx: int | None = None,
+    ) -> tuple[int | None, int | None]:
+        links = getattr(song, "a2m_links", None) or {}
+        ai = audio_idx
+        mi = midi_idx
+        if mi is not None and ai is None:
+            cand = links.get(mi)
+            if cand is not None and 0 <= cand < len(song.audio_tracks):
+                ai = int(cand)
+        if ai is not None and mi is None:
+            for m_k, a_v in links.items():
+                if a_v == ai and 0 <= m_k < len(song.tracks):
+                    mi = int(m_k)
+                    break
+        if ai is None and len(song.audio_tracks) == 1:
+            ai = 0
+        if mi is not None and not (0 <= mi < len(song.tracks)):
+            mi = None
+        if ai is not None and not (0 <= ai < len(song.audio_tracks)):
+            ai = None
+        return ai, mi
+
+    def _capture(self, song: Song) -> None:
+        self._midi_snap = [(int(t.mode), bool(t.solo)) for t in song.tracks]
+        self._audio_snap = [(bool(a.muted), bool(a.solo)) for a in song.audio_tracks]
+
+    def _restore_snap(self, song: Song) -> None:
+        if self._midi_snap is not None:
+            for t, (m, s) in zip(song.tracks, self._midi_snap):
+                t.mode = m
+                t.solo = s
+        if self._audio_snap is not None:
+            for a, (mu, s) in zip(song.audio_tracks, self._audio_snap):
+                a.muted = mu
+                a.solo = s
+
+    def apply(
+        self,
+        song: Song,
+        mode: str,
+        *,
+        audio_idx: int | None = None,
+        midi_idx: int | None = None,
+    ) -> dict:
+        act = str(mode or "restore").strip().lower()
+        if act in ("off", "restore"):
+            if self.active:
+                self._restore_snap(song)
+            self.reset()
+            return self.status_dict()
+        if act not in ("audio", "midi", "both"):
+            raise ValueError(f"invalid ab_preview mode {mode!r} (expected audio|midi|both|restore)")
+
+        ai, mi = self.resolve_pair(
+            song,
+            midi_idx=midi_idx if midi_idx is not None else self.midi_idx,
+            audio_idx=audio_idx if audio_idx is not None else self.audio_idx,
+        )
+        if act in ("audio", "both") and ai is None:
+            raise ValueError("A/B preview requires an audio_track (none linked or available)")
+        if act in ("midi", "both") and mi is None:
+            raise ValueError("A/B preview requires a MIDI track (none linked or specified)")
+
+        if not self.active:
+            self._capture(song)
+        self.active = True
+        self.mode = act
+        self.audio_idx = ai
+        self.midi_idx = mi
+
+        for i, t in enumerate(song.tracks):
+            t.solo = (act in ("midi", "both") and i == mi)
+            if t.solo:
+                t.mode &= ~1
+        for i, a in enumerate(song.audio_tracks):
+            a.solo = (act in ("audio", "both") and i == ai)
+            if a.solo:
+                a.muted = False
+        return self.status_dict()
+
+
 def copy_track_data(track: Track) -> dict:
     """Return a portable snapshot of a track's editable contents."""
     return {
@@ -911,6 +1608,7 @@ def copy_track_data(track: Track) -> dict:
         "mode": track.mode,
         "memo": track.memo,
         "measures": [list(m) for m in track.measures],
+        "mix": track.mix.clone(),
     }
 
 
@@ -922,13 +1620,51 @@ def paste_track_data(track: Track, data: dict):
     track.mode = data["mode"]
     track.memo = data["memo"]
     track.measures = [list(m) for m in data["measures"]] or [[]]
+    if "mix" in data and isinstance(data["mix"], TrackMix):
+        track.mix = data["mix"].clone()
     rebuild_extracted(track)
 
 
 def clear_track(track: Track):
     """Clear all measures of a track to a single empty measure."""
     track.measures = [[]]
+    track.mix = TrackMix()
     rebuild_extracted(track)
+
+
+def extract_track_initial_cc(track: Track) -> dict[str, int | None]:
+    """Read-only scan for initial CC7/CC10/CC91/CC93 in a MIDI track.
+
+    Prefers values appearing before the first note event; falls back to the
+    first occurrence anywhere in the track. Never mutates track data.
+    """
+    target_map = {7: "cc7", 10: "cc10", 91: "cc91", 93: "cc93"}
+    before_note: dict[str, int | None] = {v: None for v in target_map.values()}
+    anywhere: dict[str, int | None] = {v: None for v in target_map.values()}
+    saw_note = False
+    for m in track.measures:
+        for ev in m:
+            if not ev:
+                continue
+            cmd = ev[0]
+            if cmd < 0x80:
+                saw_note = True
+                continue
+            if cmd == CONTROL and len(ev) >= 4:
+                cc_num = ev[2] & 0x7F
+                key = target_map.get(cc_num)
+                if key is not None:
+                    val = ev[3] & 0x7F
+                    if not saw_note and before_note[key] is None:
+                        before_note[key] = val
+                    if anywhere[key] is None:
+                        anywhere[key] = val
+        if saw_note and all(v is not None for v in before_note.values()):
+            break
+    return {
+        k: (before_note[k] if before_note[k] is not None else anywhere[k])
+        for k in ("cc7", "cc10", "cc91", "cc93")
+    }
 
 
 def swap_tracks(song: Song, idx_a: int, idx_b: int):
@@ -1508,38 +2244,56 @@ _GRAD_STEPS = [
 
 
 def build_tempo_events(song, tempo_event_map, max_duration):
-    """Port of rcm2smf addTempoEvents.
+    """Port of rcm2smf addTempoEvents with float BPM & event-driven execution.
 
     tempo_event_map: {tick: TEMPO event tuple}.  Returns a sorted list of
     (tick, usec_per_beat) including the initial tempo at tick 0.
     """
-    base_tempo = song.tempo
+    base_tempo = float(song.tempo)
     result = {0: 60_000_000.0 / base_tempo}
-    current_tempo = float(base_tempo)
-    grad_map = None
-    for timestamp in range(max_duration):
+    if not tempo_event_map or max_duration <= 0:
+        return sorted(result.items())
+
+    event_ticks = sorted(t for t in tempo_event_map if 0 <= t < max_duration)
+    if not event_ticks:
+        return sorted(result.items())
+
+    current_tempo = base_tempo
+    for idx, ts in enumerate(event_ticks):
+        next_ev_ts = event_ticks[idx + 1] if idx + 1 < len(event_ticks) else max_duration
+        _cmd, _st, gt, vel = tempo_event_map[ts]
+        target = base_tempo * gt / 64.0
         old_tempo = current_tempo
-        if timestamp in tempo_event_map:
-            _cmd, _st, gt, vel = tempo_event_map[timestamp]
-            if vel == 0:
-                grad_map = None
-                current_tempo = float(math.trunc(base_tempo * gt / 64.0))
-            else:
-                target = math.trunc(base_tempo * gt / 64.0)
-                grad_st = _GRAD_STEPS[vel] if vel < len(_GRAD_STEPS) else None
-                if grad_st:
-                    grad_map = {}
-                    i = 0
-                    while i < grad_st:
-                        g_ts = timestamp + math.trunc(i * song.time_base / 48.0)
-                        grad_map[g_ts] = math.trunc(
-                            current_tempo + (target - current_tempo) * i / grad_st)
-                        i += 2
-                    grad_map[timestamp + math.trunc(grad_st * song.time_base / 48.0)] = target
-        if grad_map and timestamp in grad_map:
-            current_tempo = float(grad_map[timestamp])
-        if current_tempo != old_tempo and current_tempo > 0:
-            result[timestamp] = 60_000_000.0 / current_tempo
+        if vel == 0:
+            current_tempo = target
+            if current_tempo != old_tempo and current_tempo > 0:
+                result[ts] = 60_000_000.0 / current_tempo
+            continue
+
+        grad_st = _GRAD_STEPS[vel] if vel < len(_GRAD_STEPS) else None
+        if not grad_st:
+            # No graduation step table entry: preserve prior behavior (no change).
+            continue
+
+        grad_map: dict[int, float] = {}
+        start_tempo = current_tempo
+        i = 0
+        while i < grad_st:
+            g_ts = ts + math.trunc(i * song.time_base / 48.0)
+            grad_map[g_ts] = start_tempo + (target - start_tempo) * i / grad_st
+            i += 2
+        grad_map[ts + math.trunc(grad_st * song.time_base / 48.0)] = target
+
+        for g_ts in sorted(grad_map):
+            if g_ts < ts:
+                continue
+            if g_ts >= next_ev_ts:
+                break
+            old_t = current_tempo
+            current_tempo = float(grad_map[g_ts])
+            if current_tempo != old_t and current_tempo > 0:
+                result[g_ts] = 60_000_000.0 / current_tempo
+
     return sorted(result.items())
 
 
@@ -1853,6 +2607,367 @@ def expand_song(song: Song, include_muted: bool = False) -> Expanded:
             pos += measure_ticks(measure)
     exp.measure_offsets = offsets
     return exp
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: Section markers & 2-take comping helpers
+# ---------------------------------------------------------------------------
+_SUNO_TAG_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*$")
+_SUNO_MEAS_RE = re.compile(r"\s*(?:@\s*|m)(\d+)\s*$", re.IGNORECASE)
+_INSTRUMENTAL_SEC_WORDS = ("intro", "outro", "interlude", "solo", "break", "bridge", "instrumental")
+
+
+def set_section_marker(song: Song, meas: int, name: str, lyrics: str = "") -> SectionMarker:
+    """Upsert a section marker at 0-based `meas` and keep `song.sections` sorted."""
+    mi = int(meas)
+    if mi < 0:
+        raise ValueError(f"section meas must be >= 0 (got {mi})")
+    clean = str(name or "").strip()
+    if not clean:
+        raise ValueError("section name must not be empty")
+    lyr = str(lyrics or "").strip()
+    for sec in song.sections:
+        if sec.meas == mi:
+            sec.name = clean
+            sec.lyrics = lyr
+            song.sections.sort(key=lambda s: s.meas)
+            return sec
+    sec = SectionMarker(meas=mi, name=clean, lyrics=lyr)
+    song.sections.append(sec)
+    song.sections.sort(key=lambda s: s.meas)
+    return sec
+
+
+def remove_section_marker(song: Song, meas: int) -> bool:
+    """Remove the section marker at 0-based `meas`. Returns True if removed."""
+    mi = int(meas)
+    before = len(song.sections)
+    song.sections = [s for s in song.sections if s.meas != mi]
+    return len(song.sections) != before
+
+
+def section_at_measure(song: Song, meas: int) -> SectionMarker | None:
+    """Return the latest section marker with `marker.meas <= meas`, or None."""
+    if not song.sections:
+        return None
+    mi = int(meas)
+    best: SectionMarker | None = None
+    for sec in sorted(song.sections, key=lambda s: s.meas):
+        if sec.meas <= mi:
+            best = sec
+        else:
+            break
+    return best
+
+
+def _is_instrumental_section_name(name: str) -> bool:
+    low = name.lower()
+    return any(w in low for w in _INSTRUMENTAL_SEC_WORDS)
+
+
+def parse_suno_lyrics_sections(
+    text: str,
+    *,
+    total_measures: int | None = None,
+    start_meas: int = 0,
+    default_bars: int = 8,
+) -> list[SectionMarker]:
+    """Parse Suno-style bracket tags (e.g. ``[Intro]``, ``[Verse 1 @9]``) into SectionMarkers."""
+    raw_sections: list[dict] = []
+    cur: dict | None = None
+    for line in str(text or "").splitlines():
+        m = _SUNO_TAG_RE.match(line)
+        if m:
+            inner = m.group(1).strip()
+            explicit: int | None = None
+            mm = _SUNO_MEAS_RE.search(inner)
+            if mm:
+                n = int(mm.group(1))
+                if n >= 1:
+                    explicit = n - 1
+                    inner = inner[:mm.start()].strip()
+            if not inner:
+                continue
+            cur = {"name": inner, "explicit": explicit, "lines": []}
+            raw_sections.append(cur)
+        elif cur is not None:
+            stripped = line.strip()
+            if stripped:
+                cur["lines"].append(stripped)
+
+    if not raw_sections:
+        return []
+
+    n_sec = len(raw_sections)
+    base_start = max(0, int(start_meas))
+    def_bars = max(1, int(default_bars))
+    use_total = int(total_measures) if (total_measures is not None and int(total_measures) > base_start) else None
+
+    if use_total is not None and any(s["explicit"] is None for s in raw_sections):
+        avail = use_total - base_start
+        weights: list[float] = []
+        for s in raw_sections:
+            if not s["lines"] and _is_instrumental_section_name(s["name"]):
+                weights.append(1.0)
+            else:
+                weights.append(max(1.0, min(3.0, len(s["lines"]) / 4.0)))
+        total_w = sum(weights) or 1.0
+        snap4 = avail >= n_sec * 4
+        # Distribute unplaced runs between explicit anchors (or across [base_start, use_total)).
+        placed: list[int] = [s["explicit"] if s["explicit"] is not None else -1 for s in raw_sections]
+        i = 0
+        while i < n_sec:
+            if placed[i] >= 0:
+                i += 1
+                continue
+            run_lo = i
+            while i < n_sec and placed[i] < 0:
+                i += 1
+            run_hi = i  # exclusive
+            anchor_lo = (placed[run_lo - 1] + 1) if run_lo > 0 else base_start
+            if run_hi < n_sec:
+                anchor_hi = max(anchor_lo + (run_hi - run_lo), placed[run_hi])
+            else:
+                anchor_hi = max(anchor_lo + (run_hi - run_lo), use_total)
+            span = anchor_hi - anchor_lo
+            run_w = weights[run_lo:run_hi]
+            w_sum = sum(run_w) or 1.0
+            acc = 0.0
+            prev_m = anchor_lo - 1
+            for k in range(run_hi - run_lo):
+                idx = run_lo + k
+                if k == 0 and run_lo == 0:
+                    pos = anchor_lo
+                else:
+                    raw_pos = anchor_lo + (acc / w_sum) * span
+                    if snap4 and k > 0:
+                        raw_pos = round(raw_pos / 4.0) * 4.0
+                    pos = int(round(raw_pos))
+                min_pos = prev_m + 1
+                max_pos = anchor_hi - (run_hi - idx)
+                if max_pos < min_pos:
+                    pos = min_pos
+                else:
+                    pos = max(min_pos, min(max_pos, pos))
+                placed[idx] = pos
+                prev_m = pos
+                acc += run_w[k]
+    else:
+        placed = []
+        cursor = base_start
+        for s in raw_sections:
+            if s["explicit"] is not None:
+                pos = int(s["explicit"])
+            else:
+                pos = cursor
+            placed.append(pos)
+            step = 4 if (not s["lines"] and _is_instrumental_section_name(s["name"])) else def_bars
+            cursor = pos + step
+
+    out: list[SectionMarker] = []
+    for s, pos in zip(raw_sections, placed):
+        out.append(SectionMarker(
+            meas=max(0, int(pos)),
+            name=s["name"],
+            lyrics="\n".join(s["lines"]),
+        ))
+    out.sort(key=lambda m: m.meas)
+    return out
+
+
+def import_suno_sections(
+    song: Song,
+    text: str,
+    *,
+    replace: bool = True,
+    default_bars: int = 8,
+) -> list[SectionMarker]:
+    """Parse Suno lyrics text and apply markers to `song.sections`."""
+    total_m = song.max_measures() or None
+    parsed = parse_suno_lyrics_sections(text, total_measures=total_m, default_bars=default_bars)
+    if replace:
+        song.sections = list(parsed)
+    else:
+        for sec in parsed:
+            set_section_marker(song, sec.meas, sec.name, sec.lyrics)
+    return list(parsed)
+
+
+def parse_comp_choices(choices, start_meas: int = 0, end_meas: int | None = None) -> dict[int, str]:
+    """Parse 2-take comp choices into 0-based ``{meas_idx: 'A' | 'B'}``.
+
+    Accepts:
+      - dict ``{1: "A", "2": "B"}`` (1-based measure keys)
+      - list of range dicts ``[{"start_meas": 1, "end_meas": 4, "take": "A"}, ...]``
+      - string ``"1-4:A,5-8:B,9:A"`` or sequential ``"A,A,B,B"`` (from `start_meas`)
+    """
+    sm = max(0, int(start_meas))
+    out: dict[int, str] = {}
+
+    def _norm_take(val) -> str:
+        t = str(val or "").strip().upper()
+        if t not in ("A", "B"):
+            raise ValueError(f"invalid take choice {val!r} (expected 'A' or 'B')")
+        return t
+
+    if isinstance(choices, dict):
+        for k, v in choices.items():
+            m1 = int(k)
+            if m1 < 1:
+                raise ValueError(f"measure number must be >= 1 (got {k!r})")
+            out[m1 - 1] = _norm_take(v)
+    elif isinstance(choices, list):
+        for item in choices:
+            if not isinstance(item, dict):
+                raise ValueError(f"choice list item must be a dict (got {item!r})")
+            tk = _norm_take(item.get("take"))
+            if "meas" in item and item["meas"] is not None:
+                m1 = int(item["meas"])
+                if m1 < 1:
+                    raise ValueError(f"measure number must be >= 1 (got {m1})")
+                out[m1 - 1] = tk
+            else:
+                a = int(item.get("start_meas", 1))
+                b = int(item.get("end_meas", a))
+                if a < 1 or b < a:
+                    raise ValueError(f"invalid choice range {a}..{b}")
+                for m1 in range(a, b + 1):
+                    out[m1 - 1] = tk
+    elif isinstance(choices, str):
+        s = choices.strip()
+        if not s:
+            raise ValueError("empty comp choices string")
+        tokens = [tok.strip() for tok in s.split(",") if tok.strip()]
+        cursor = sm
+        for tok in tokens:
+            if ":" in tok:
+                rng, tk_raw = tok.split(":", 1)
+                tk = _norm_take(tk_raw)
+                rng = rng.strip()
+                if "-" in rng:
+                    a_s, b_s = rng.split("-", 1)
+                    a, b = int(a_s.strip()), int(b_s.strip())
+                else:
+                    a = b = int(rng)
+                if a < 1 or b < a:
+                    raise ValueError(f"invalid choice range {tok!r}")
+                for m1 in range(a, b + 1):
+                    out[m1 - 1] = tk
+                cursor = max(cursor, b)
+            else:
+                tk = _norm_take(tok)
+                out[cursor] = tk
+                cursor += 1
+    else:
+        raise ValueError(f"unsupported comp choices type: {type(choices).__name__}")
+
+    if end_meas is not None:
+        em = max(sm, int(end_meas))
+        out = {mi: tk for mi, tk in out.items() if sm <= mi <= em}
+    if not out:
+        raise ValueError("no valid comp choices resolved")
+    return dict(sorted(out.items()))
+
+
+def _resolve_track_measure_copy(track: Track, mi: int) -> list:
+    if not (0 <= mi < len(track.measures)):
+        return []
+    cur = mi
+    hops = 0
+    while 0 <= cur < len(track.measures) and hops < 32:
+        m = track.measures[cur]
+        if len(m) == 1 and m[0][0] == SAME_MEAS:
+            tgt = m[0][1]
+            if tgt == cur or not (0 <= tgt < len(track.measures)):
+                return []
+            cur = tgt
+            hops += 1
+            continue
+        return list(m)
+    return []
+
+
+def comp_midi_takes(
+    song: Song,
+    track_a_idx: int,
+    track_b_idx: int,
+    choices_map: dict[int, str],
+    *,
+    dest_track_idx: int | None = None,
+    mute_sources: bool = True,
+) -> dict:
+    """Build a comped MIDI track from 2 takes using 0-based `choices_map`."""
+    if not (0 <= track_a_idx < len(song.tracks)):
+        raise ValueError(f"track_a out of range: {track_a_idx}")
+    if not (0 <= track_b_idx < len(song.tracks)):
+        raise ValueError(f"track_b out of range: {track_b_idx}")
+    if not choices_map:
+        raise ValueError("choices_map must not be empty")
+
+    tr_a = song.tracks[track_a_idx]
+    tr_b = song.tracks[track_b_idx]
+
+    if dest_track_idx is not None:
+        if not (0 <= dest_track_idx < len(song.tracks)):
+            raise ValueError(f"dest_track out of range: {dest_track_idx}")
+        di = dest_track_idx
+    else:
+        def _has_notes(t: Track) -> bool:
+            return any(ev[0] < 0x80 and len(ev) >= 4 for m in t.measures for ev in m)
+        di = -1
+        for idx in range(max(track_a_idx, track_b_idx) + 1, len(song.tracks)):
+            if not _has_notes(song.tracks[idx]):
+                di = idx
+                break
+        if di < 0:
+            for idx, tr in enumerate(song.tracks):
+                if idx not in (track_a_idx, track_b_idx) and not _has_notes(tr):
+                    di = idx
+                    break
+        if di < 0:
+            di = track_a_idx
+
+    dest = song.tracks[di]
+    if di not in (track_a_idx, track_b_idx):
+        dest.midi_ch = tr_a.midi_ch
+        dest.key_shift = tr_a.key_shift
+        dest.st_shift = tr_a.st_shift
+        dest.memo = f"COMP T{track_a_idx + 1}+T{track_b_idx + 1}".encode("cp932", errors="replace")[:36]
+        dest.mode &= ~1  # unmute comp destination
+
+    need_len = max(choices_map) + 1
+    while len(dest.measures) < need_len:
+        dest.measures.append([])
+
+    from_a = 0
+    from_b = 0
+    for mi, tk in sorted(choices_map.items()):
+        t_norm = str(tk).strip().upper()
+        if t_norm == "A":
+            dest.measures[mi] = _resolve_track_measure_copy(tr_a, mi)
+            from_a += 1
+        elif t_norm == "B":
+            dest.measures[mi] = _resolve_track_measure_copy(tr_b, mi)
+            from_b += 1
+        else:
+            raise ValueError(f"invalid take {tk!r} for measure {mi + 1}")
+    rebuild_extracted(dest)
+
+    muted_list: list[int] = []
+    if mute_sources:
+        for src_i in (track_a_idx, track_b_idx):
+            if src_i != di:
+                song.tracks[src_i].mode |= 1
+                if (src_i + 1) not in muted_list:
+                    muted_list.append(src_i + 1)
+
+    return {
+        "dest_track": di + 1,
+        "from_a": from_a,
+        "from_b": from_b,
+        "measures_comped": from_a + from_b,
+        "muted_sources": muted_list,
+    }
 
 
 def _device_sysex(cmd, ch_no, gt, vel):

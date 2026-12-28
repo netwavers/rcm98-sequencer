@@ -103,3 +103,22 @@ GM_DRUM_NAMES = {
     77: "Low Wood Block", 78: "Mute Cuica", 79: "Open Cuica",
     80: "Mute Triangle", 81: "Open Triangle",
 }
+
+# Roland GS / GM drum kit names (channel 10 / 0-based ch 9 program numbers).
+GS_DRUM_KIT_NAMES = {
+    0: "Standard Kit",
+    8: "Room Kit",
+    16: "Power Kit",
+    24: "Electronic Kit",
+    25: "TR-808 Kit",
+    32: "Jazz Kit",
+    40: "Brush Kit",
+    48: "Orchestra Kit",
+    56: "SFX Kit",
+    127: "CM-64/32L Kit",
+}
+
+
+def drum_kit_name(prog: int) -> str:
+    p = int(prog) & 0x7F
+    return GS_DRUM_KIT_NAMES.get(p, f"Drum Kit {p}")

@@ -34,7 +34,7 @@ REF_DIR = os.path.join(HERE, "refs_corpus2")
 
 
 def _build_sample_song():
-    song = model.new_song(title="PHASE8 TEST", tracks=18, time_base=48,
+    song = model.new_song(title="PHASE8 TEST", tracks=18, time_base=480,
                           tempo=128, beat_n=3, beat_d=4, key=2)
     song.play_bias = -2
     song.rhythm_assigns[0] = {"name": b"MyKick", "note_no": 36, "gate_time": 2}
@@ -45,9 +45,9 @@ def _build_sample_song():
         [
             (model.PROGRAM, 0, 25, 0),
             (model.CONTROL, 0, 11, 110),
-            (60, 48, 44, 100),
-            (64, 48, 44, 95),
-            (67, 48, 44, 90),
+            (60, 480, 440, 100),
+            (64, 480, 440, 95),
+            (67, 480, 440, 90),
         ],
     ]
     model.rebuild_extracted(tr)
@@ -60,8 +60,10 @@ def check_8a(tmp):
     for ext, fn in (("rcp", format_rcp_export.export_rcp),
                     ("g36", format_rcp_export.export_g36)):
         dest = os.path.join(tmp, f"roundtrip.{ext}")
-        fn(song, dest)
+        res = fn(song, dest)
+        assert not res.get("warnings"), (ext, res.get("warnings"))
         reloaded = format_rcp.load_file(dest)
+        assert reloaded.time_base == 480
         assert reloaded.title_text() == "PHASE8 TEST"
         assert reloaded.tempo == 128
         assert (reloaded.beat_n, reloaded.beat_d) == (3, 4)
@@ -74,26 +76,26 @@ def check_8a(tmp):
         re_exp = model.expand_song(reloaded)
         assert (re_exp.note_on_count, re_exp.total_ticks) == (
             base_exp.note_on_count, base_exp.total_ticks)
-    print("8a PASS (RCP & G36 header/tables/events roundtrip)")
+    print("8a PASS (RCP legacy & G36 header/tables/events TB480 roundtrip)")
 
 
 def check_8b(tmp):
-    song = model.new_song(title="STRUCT TEST", time_base=48, tempo=120)
+    song = model.new_song(title="STRUCT TEST", time_base=480, tempo=120)
     tr = song.tracks[0]
     tr.measures = [
-        [(60, 48, 44, 100), (64, 48, 44, 100)],  # meas 0: 2 notes (96 ticks)
-        [],                                       # meas 1 -> SameMeas 0
+        [(60, 480, 440, 100), (64, 480, 440, 100)],  # meas 0: 2 notes (960 ticks)
+        [],                                          # meas 1 -> SameMeas 0
         [
             (model.LOOP_START, 0, 0, 0),
-            (67, 48, 44, 100),
-            (model.LOOP_END, 3, 0, 0),            # 3 repeats -> 3 notes (144 ticks)
+            (67, 480, 440, 100),
+            (model.LOOP_END, 3, 0, 0),               # 3 repeats -> 3 notes (1440 ticks)
         ],
     ]
     model.set_same_measure(tr, 1, 0)
     model.rebuild_extracted(tr)
     exp = model.expand_song(song)
     assert exp.note_on_count == 7, exp.note_on_count  # 2 + 2 + 3
-    assert exp.total_ticks == 96 + 96 + 144, exp.total_ticks
+    assert exp.total_ticks == 960 + 960 + 1440, exp.total_ticks
 
     for ext, fn in (("rcp", format_rcp_export.export_rcp),
                     ("g36", format_rcp_export.export_g36)):
@@ -106,12 +108,12 @@ def check_8b(tmp):
 
     # Expand SameMeas in place
     assert model.expand_same_measure(tr, 1) is True
-    assert tr.measures[1] == [(60, 48, 44, 100), (64, 48, 44, 100)]
-    print("8b PASS (SameMeas & LoopStart/LoopEnd expand + RCP/G36 roundtrip)")
+    assert tr.measures[1] == [(60, 480, 440, 100), (64, 480, 440, 100)]
+    print("8b PASS (SameMeas & LoopStart/LoopEnd expand + RCP/G36 TB480 roundtrip)")
 
 
 def check_8c(tmp):
-    """Non-destructive roundtrip of all bundled corpus files into tmp."""
+    """Non-destructive roundtrip of all bundled corpus files into tmp as G36 (TB480)."""
     files = sorted(glob.glob(os.path.join(REF_DIR, "*.RCP"))
                    + glob.glob(os.path.join(REF_DIR, "*.rcp"))
                    + glob.glob(os.path.join(REF_DIR, "*.G36")))
@@ -119,28 +121,12 @@ def check_8c(tmp):
     ok = 0
     for idx, src in enumerate(files):
         song = format_rcp.load_file(os.fsencode(src))
+        assert song.time_base == 480
         # Compare pure music expansion (control files stay untouched in REF_DIR)
         song.ctrl_sysex.clear()
         orig_exp = model.expand_song(song)
-        use_g36 = song.is_g
-        if not use_g36:
-            # Check if any track exceeds RCP 64KB or 8-bit ST/GT
-            for t in song.tracks:
-                if any(ev[0] < 0xF5 and ((len(ev) > 1 and ev[1] > 255)
-                                         or (len(ev) > 2 and ev[2] > 255))
-                       for m in t.measures for ev in m):
-                    use_g36 = True
-                    break
-        ext = "g36" if use_g36 else "rcp"
-        dest = os.path.join(tmp, f"c_{idx}.{ext}")
-        try:
-            if use_g36:
-                format_rcp_export.export_g36(song, dest)
-            else:
-                format_rcp_export.export_rcp(song, dest)
-        except model.RcmError:
-            dest = os.path.join(tmp, f"c_{idx}.g36")
-            format_rcp_export.export_g36(song, dest)
+        dest = os.path.join(tmp, f"c_{idx}.g36")
+        format_rcp_export.export_g36(song, dest)
         reloaded = format_rcp.load_file(dest)
         reloaded.ctrl_sysex.clear()
         re_exp = model.expand_song(reloaded)
@@ -150,7 +136,7 @@ def check_8c(tmp):
                 (orig_exp.note_on_count, orig_exp.total_ticks),
                 (re_exp.note_on_count, re_exp.total_ticks))
         ok += 1
-    print(f"8c PASS (non-destructive corpus roundtrip: {ok}/{len(files)} exact match)")
+    print(f"8c PASS (non-destructive corpus roundtrip as G36/TB480: {ok}/{len(files)} exact match)")
 
 
 def check_tui_e2e(tmp):

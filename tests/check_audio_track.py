@@ -66,14 +66,14 @@ def _wav_peak(path: str) -> float:
 
 
 def _make_midi_song() -> model.Song:
-    song = model.new_song(title="AUDIO TEST", tracks=2, time_base=48, tempo=120)
+    song = model.new_song(title="AUDIO TEST", tracks=2, time_base=480, tempo=120)
     t1 = song.tracks[0]
     t1.midi_ch = 0
     t1.memo = b"Keys"
     t1.measures = [[
         (model.PROGRAM, 0, 0, 0),
-        (60, 48, 44, 100),
-        (64, 48, 44, 100),
+        (60, 480, 440, 100),
+        (64, 480, 440, 100),
     ]]
     model.rebuild_extracted(t1)
     return song
@@ -149,7 +149,7 @@ def test_sidecar_roundtrip():
                     model.AudioClip(
                         path=wav_a,
                         start_meas=1,
-                        start_tick=24,
+                        start_tick=240,
                         offset_ms=10.0,
                         trim_in_sec=0.05,
                         trim_out_sec=0.45,
@@ -181,7 +181,7 @@ def test_sidecar_roundtrip():
             at = loaded.audio_tracks[0]
             assert at.name == "Vocals" and at.gain_db == -2.5 and at.pan == 0.2
             c = at.clips[0]
-            assert c.start_meas == 1 and c.start_tick == 24
+            assert c.start_meas == 1 and c.start_tick == 240, c.start_tick
             assert c.trim_in_sec == 0.05 and c.trim_out_sec == 0.45
             assert c.fade_in_sec == 0.02 and c.fade_out_sec == 0.03
 

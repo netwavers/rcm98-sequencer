@@ -1,4 +1,4 @@
-"""MCP stdio server exposing full control of RCM98 (22 tools + 3 resources).
+"""MCP stdio server exposing full control of RCM98 (23 tools + 3 resources).
 
 Supports two execution modes using the exact same tool schema:
   - Mode A (headless): hosts a local SessionController (with lazy audio).
@@ -33,6 +33,10 @@ def build_server(
         "rcm98-sequencer",
         instructions=(
             "Full-control MCP server for the RCM98-style TUI MIDI sequencer. "
+            "Internal resolution is unified to TB480 (quarter note = 480 ticks, "
+            "eighth = 240, sixteenth = 120; 4/4 measure = 1920 ticks). "
+            "Default save format is .g36 (.rcp is legacy TB48 export with lossy warnings). "
+            "Tempo supports fractional BPM (e.g. 117.5). "
             "Track numbers and measure numbers are 1-based. "
             "event_idx / after_idx / start_idx / end_idx are 0-based "
             "(after_idx=-1 inserts at the start of a measure). "
@@ -58,13 +62,13 @@ def build_server(
     def song_new(
         title: str = "UNTITLED",
         tracks: int = 18,
-        time_base: int = 48,
-        tempo: int = 120,
+        time_base: int = 480,
+        tempo: float = 120.0,
         beat_n: int = 4,
         beat_d: int = 4,
         key: str = "C",
     ) -> dict[str, Any]:
-        """Create a new blank song (resets undo history and playback)."""
+        """Create a new blank song (TB480 fixed; tempo supports fractional BPM like 117.5). Resets undo history and playback."""
         return _call(
             "song_new",
             title=title, tracks=tracks, time_base=time_base,
@@ -73,12 +77,12 @@ def build_server(
 
     @mcp.tool()
     def song_load(path: str) -> dict[str, Any]:
-        """Load an .rcp, .r36, .g36, .mid, or .midi file."""
+        """Load an .rcp, .r36, .g36, .mid, or .midi file (automatically normalized to internal TB480)."""
         return _call("song_load", path=path)
 
     @mcp.tool()
     def song_save(path: str, overwrite: bool = False) -> dict[str, Any]:
-        """Save the song; format is chosen by extension (.rcp/.r36/.g36/.mid). Refuses overwrite unless overwrite=True."""
+        """Save the song; format is chosen by extension (.g36 recommended, .mid, or legacy TB48 .rcp/.r36 with quantization warnings). Refuses overwrite unless overwrite=True."""
         return _call("song_save", path=path, overwrite=overwrite)
 
     @mcp.tool()
@@ -89,18 +93,26 @@ def build_server(
     @mcp.tool()
     def song_config(
         title: str | None = None,
-        tempo: int | None = None,
+        tempo: float | None = None,
         beat: str | None = None,
         key: str | None = None,
         time_base: int | None = None,
         play_bias: int | None = None,
         auto_key: bool = False,
+        section_op: str | None = None,
+        section_meas: int | None = None,
+        section_name: str | None = None,
+        section_lyrics: str | None = None,
+        sections: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Update song header fields (beat like '4/4', key like 'F#m', or auto_key=True to detect key)."""
+        """Update song header fields and section markers. tempo accepts fractional BPM (e.g. 117.5); time_base is fixed to 480; auto_key=True detects key. section_op: 'list'|'set'|'remove'|'clear'|'import_suno' (1-based section_meas, Suno bracket tags in section_lyrics). sections: [{meas|time_sec, name, lyrics?}]."""
         return _call(
             "song_config",
             title=title, tempo=tempo, beat=beat, key=key,
             time_base=time_base, play_bias=play_bias, auto_key=auto_key,
+            section_op=section_op, section_meas=section_meas,
+            section_name=section_name, section_lyrics=section_lyrics,
+            sections=sections,
         )
 
     @mcp.tool()
@@ -128,9 +140,24 @@ def build_server(
         )
 
     @mcp.tool()
-    def track_op(op: str, track: int, target_track: int | None = None) -> dict[str, Any]:
-        """Track operation on 1-based track. op: 'copy' | 'paste' | 'clear' | 'swap' | 'merge'."""
-        return _call("track_op", op=op, track=track, target_track=target_track)
+    def track_op(
+        op: str,
+        track: int,
+        target_track: int | None = None,
+        dest_track: int | None = None,
+        choices: Any = "auto",
+        start_meas: int = 1,
+        end_meas: int | None = None,
+        mute_sources: bool = True,
+        key: str | None = None,
+    ) -> dict[str, Any]:
+        """Track operation on 1-based track. op: 'copy' | 'paste' | 'clear' | 'swap' | 'merge' | 'compare_takes' | 'comp_takes' (choices='auto'|'1-4:A,5-8:B'|dict)."""
+        return _call(
+            "track_op", op=op, track=track, target_track=target_track,
+            dest_track=dest_track, choices=choices,
+            start_meas=start_meas, end_meas=end_meas,
+            mute_sources=mute_sources, key=key,
+        )
 
     # -- C. Measures / Structure / Bulk Notes (3) -------------------------
     @mcp.tool()
@@ -187,7 +214,7 @@ def build_server(
         text: str = "",
         chord: bool = False,
     ) -> dict[str, Any]:
-        """Insert a note, chord, rest, or special event (PROGRAM, CONTROL, PITCH, TEMPO, BANK_PRG, BANK_PRG_L, MIDI_CH, AFTER_C, AFTER_K, MUSIC_KEY, COMMENT, LOOP_START, LOOP_END). after_idx is 0-based (-1 = start)."""
+        """Insert a note, chord, rest, or special event (PROGRAM, CONTROL, PITCH, TEMPO, BANK_PRG, BANK_PRG_L, MIDI_CH, AFTER_C, AFTER_K, MUSIC_KEY, COMMENT, LOOP_START, LOOP_END). Raw st/gt are in TB480 ticks (quarter=480, sixteenth=120). after_idx is 0-based (-1 = start)."""
         return _call(
             "event_insert",
             track=track, meas=meas, after_idx=after_idx, kind=kind,
@@ -203,7 +230,7 @@ def build_server(
         field: str,
         value: int | str,
     ) -> dict[str, Any]:
-        """Edit one field ('note' | 'st' | 'gt' | 'vel') of a 0-based event_idx in 1-based track/meas."""
+        """Edit one field ('note' | 'st' | 'gt' | 'vel') of a 0-based event_idx in 1-based track/meas. Raw st/gt are in TB480 ticks (quarter=480)."""
         return _call(
             "event_edit",
             track=track, meas=meas, event_idx=event_idx, field=field, value=value,
@@ -225,17 +252,26 @@ def build_server(
     @mcp.tool()
     def transform(
         track: int,
-        meas: int,
-        op: str,
-        value: str | int,
+        meas: int = 1,
+        op: str = "",
+        value: str | int = "",
         start_idx: int | None = None,
         end_idx: int | None = None,
+        end_meas: int | None = None,
+        scale_mode: str = "remove",
+        merge_gap_ticks: int | None = None,
+        min_gt: int | None = None,
+        dry_run: bool = False,
+        key: str | None = None,
     ) -> dict[str, Any]:
-        """Batch-transform a measure or 0-based event range. op: 'transpose' | 'vel_offset' | 'vel_ramp' (e.g. '40-110') | 'gate_ratio' | 'quantize'."""
+        """Batch-transform a measure, 0-based event range, or full track (op='cleanup'). op: 'transpose' | 'vel_offset' | 'vel_ramp' (e.g. '40-110') | 'gate_ratio' | 'quantize' (TB480 ticks, 120=1/16) | 'scale_remove' | 'scale_snap' | 'merge_splits' | 'min_duration' | 'cleanup'."""
         return _call(
             "transform",
             track=track, meas=meas, op=op, value=value,
             start_idx=start_idx, end_idx=end_idx,
+            end_meas=end_meas, scale_mode=scale_mode,
+            merge_gap_ticks=merge_gap_ticks, min_gt=min_gt,
+            dry_run=dry_run, key=key,
         )
 
     # -- E. Rhythm Matrix & RCM Tables (2) --------------------------------
@@ -280,12 +316,16 @@ def build_server(
         note: int = 60,
         velocity: int = 100,
         duration_ms: int = 250,
+        audio_track: int | None = None,
+        clip_idx: int = 0,
+        ab_mode: str = "audio",
     ) -> dict[str, Any]:
-        """Transport control & audition. op: 'status' | 'play' | 'pause' | 'resume' | 'stop' | 'audition_note'."""
+        """Transport control, audition & A/B preview. op: 'status' | 'play' | 'pause' | 'resume' | 'stop' | 'audition_note' | 'audition_audio' | 'ab_preview' (ab_mode: 'audio'|'midi'|'both'|'restore')."""
         return _call(
             "player_transport",
             op=op, from_meas=from_meas, track=track, channel=channel,
             note=note, velocity=velocity, duration_ms=duration_ms,
+            audio_track=audio_track, clip_idx=clip_idx, ab_mode=ab_mode,
         )
 
     @mcp.tool()
@@ -298,14 +338,22 @@ def build_server(
         clear_bend_override: bool = False,
         port: str | None = None,
         list_ports: bool = False,
+        synth_plugin: str | None = None,
+        synth_preset: str | None = None,
+        synth_config: dict[str, Any] | None = None,
+        list_synths: bool = False,
+        save_to_song: bool = True,
     ) -> dict[str, Any]:
-        """Configure loop range ('1-4'), metronome, GM/GS map, bend range override (1..24), and MIDI output port."""
+        """Configure loop range ('1-4'), metronome, GM/GS map, bend range override (1..24), MIDI output port, and synth plugin/preset (e.g. synth_plugin='fluidsynth', synth_preset='generaluser_gs')."""
         return _call(
             "player_config",
             loop_range=loop_range, clear_loop=clear_loop,
             metronome=metronome, gm_translate=gm_translate,
             bend_override=bend_override, clear_bend_override=clear_bend_override,
             port=port, list_ports=list_ports,
+            synth_plugin=synth_plugin, synth_preset=synth_preset,
+            synth_config=synth_config, list_synths=list_synths,
+            save_to_song=save_to_song,
         )
 
     @mcp.tool()
@@ -315,11 +363,19 @@ def build_server(
         meas: int = 1,
         param: str | None = None,
         width: int = 32,
+        key: str | None = None,
+        start_meas: int = 1,
+        end_meas: int | None = None,
+        simple: bool = False,
+        include_slash: bool = True,
+        split_bars: str = "auto",
     ) -> dict[str, Any]:
-        """Music theory & controller lane analysis. op: 'detect_key' | 'controller_lane' (param: 'VEL'|'PITCH'|'CC:11')."""
+        """Music theory, controller lane, track quality & chord analysis. op: 'detect_key' | 'controller_lane' (param: 'VEL'|'PITCH'|'CC:11') | 'quality' | 'chords' (adaptive half-bar split via split_bars='auto'|'none'|'half', slash/hybrid on-chords via include_slash=True)."""
         return _call(
             "theory_analyze",
-            op=op, track=track, meas=meas, param=param, width=width,
+            op=op, track=track, meas=meas, param=param, width=width, key=key,
+            start_meas=start_meas, end_meas=end_meas,
+            simple=simple, include_slash=include_slash, split_bars=split_bars,
         )
 
     @mcp.tool()
@@ -345,8 +401,20 @@ def build_server(
         mode: str = "auto",
         target_track: int | None = None,
         quantize: int = 16,
+        bpm_min: float = 60.0,
+        bpm_max: float = 200.0,
+        hint_bpm: float | None = None,
+        apply: bool = False,
+        end_meas: int | None = None,
+        ramp_sec: float | None = None,
+        label: str | None = None,
+        take_b: int | None = None,
+        choices: Any = None,
+        target_audio_track: int | None = None,
+        crossfade_sec: float = 0.05,
+        mute_sources: bool = True,
     ) -> dict[str, Any]:
-        """Manage Audio Tracks (1-based) and clips (0-based), including Suno stem directory import and Audio->MIDI conversion. op: 'list' | 'add' | 'import_dir' | 'config' | 'remove' | 'clear' | 'set_offset' | 'clip_add' | 'clip_edit' | 'clip_remove' | 'to_midi' | 'import_midi'."""
+        """Manage Audio Tracks (1-based) and clips (0-based), gain automation (1-based inclusive start_meas..end_meas, None=EOF), Suno late-rhythm patch, and 2-take comping. op: 'list' | 'add' | 'import_dir' | 'config' | 'remove' | 'clear' | 'set_offset' | 'clip_add' | 'clip_edit' | 'clip_remove' | 'to_midi' | 'import_midi' | 'fit_tempo' | 'gain_auto_list' | 'gain_auto_add' | 'gain_auto_clear' | 'suno_rhythm_patch' | 'compare_takes' | 'comp_takes'."""
         return _call(
             "audio_track_op",
             op=op, audio_track=audio_track, clip_idx=clip_idx, path=path,
@@ -357,12 +425,19 @@ def build_server(
             fade_in_sec=fade_in_sec, fade_out_sec=fade_out_sec,
             gain_db=gain_db, pan=pan, muted=muted, solo=solo,
             mode=mode, target_track=target_track, quantize=quantize,
+            bpm_min=bpm_min, bpm_max=bpm_max, hint_bpm=hint_bpm, apply=apply,
+            end_meas=end_meas, ramp_sec=ramp_sec, label=label,
+            take_b=take_b, choices=choices,
+            target_audio_track=target_audio_track,
+            crossfade_sec=crossfade_sec, mute_sources=mute_sources,
         )
 
     @mcp.tool()
     def audio_render(
         path: str,
         soundfont: str | None = None,
+        synth_plugin: str | None = None,
+        synth_preset: str | None = None,
         sample_rate: int = 44100,
         gain: float = 0.6,
         normalize: bool = False,
@@ -372,12 +447,42 @@ def build_server(
         overwrite: bool = False,
         include_audio: bool = True,
     ) -> dict[str, Any]:
-        """Offline-render the song (MIDI + Audio Tracks) to WAV/MP3/FLAC/OGG via FluidSynth/ffmpeg (or per-track stems into directory `path` when stems=True), honoring MUTE/SOLO, GM/GS map, program overrides, and bend range. Refuses overwrite unless overwrite=True."""
+        """Offline-render the song (MIDI + Audio Tracks) to WAV/MP3/FLAC/OGG via the active synth plugin (or explicit synth_plugin/synth_preset/soundfont), or per-track stems into directory `path` when stems=True."""
         return _call(
             "audio_render",
-            path=path, soundfont=soundfont, sample_rate=sample_rate, gain=gain,
+            path=path, soundfont=soundfont,
+            synth_plugin=synth_plugin, synth_preset=synth_preset,
+            sample_rate=sample_rate, gain=gain,
             normalize=normalize, stems=stems, format=format,
             tail_sec=tail_sec, overwrite=overwrite, include_audio=include_audio,
+        )
+
+    @mcp.tool()
+    def mixer_op(
+        op: str = "list",
+        target: str = "midi",
+        track: int | None = None,
+        audio_track: int | None = None,
+        gain_db: float | None = None,
+        gain_delta_db: float | None = None,
+        pan: float | str | None = None,
+        eq_low_db: float | None = None,
+        eq_mid_db: float | None = None,
+        eq_high_db: float | None = None,
+        reverb_send: int | None = None,
+        chorus_send: int | None = None,
+        muted: bool | None = None,
+        solo: bool | None = None,
+        items: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Audio-return mixer control (sidecar-persisted, Undo-able, live during playback). op: 'list'|'set'|'batch_set'|'reset'. target: 'midi'|'audio'|'master'|'all'. Use gain_delta_db (e.g. -2.0) for relative adjustments; pan accepts -1..1, -100..100, or 'L25'/'R50'/'C'; EQ bands are -12..+12 dB (200Hz/1kHz/4kHz). Returns dB & linear gain plus read-only song CC7/CC10/CC91/CC93 reference."""
+        return _call(
+            "mixer_op",
+            op=op, target=target, track=track, audio_track=audio_track,
+            gain_db=gain_db, gain_delta_db=gain_delta_db, pan=pan,
+            eq_low_db=eq_low_db, eq_mid_db=eq_mid_db, eq_high_db=eq_high_db,
+            reverb_send=reverb_send, chorus_send=chorus_send,
+            muted=muted, solo=solo, items=items,
         )
 
     # -- MCP Resources (3) ------------------------------------------------

@@ -9,6 +9,7 @@ events) files.
 
 from __future__ import annotations
 
+import copy
 import os
 import struct
 
@@ -159,30 +160,69 @@ def _encode_track_records(track: model.Track, event_len: int) -> list:
 
 
 def export_rcp(song: model.Song, dest_path) -> dict:
-    """Export `song` as a Come On Music RCP/R36 file (4-byte events)."""
+    """Export `song` as a legacy Come On Music RCP/R36 file (TB48, 4-byte events).
+
+    Internally songs use TB480; a temporary copy is rescaled to TB48 before
+    writing without mutating `song`. Any lossy tick rounding is reported in
+    ``result["warnings"]``.
+    """
+    warnings: list[str] = []
+    if song.time_base != 48:
+        exp_song = copy.deepcopy(song)
+        res = model.rescale_song_time_base(exp_song, 48, warn=False)
+        if res["lossy"]:
+            warnings.append(
+                f"Legacy RCP export quantized {res['lossy_events']} tick value(s) "
+                f"from TB{song.time_base} to TB48"
+            )
+    else:
+        exp_song = song
+
+    # Verify every event fits in RCP's 8-bit ST/GT fields after scaling.
+    for ti, track in enumerate(exp_song.tracks):
+        for mi, measure in enumerate(track.measures):
+            for ev in measure:
+                cmd = ev[0]
+                if cmd in (model.SAME_MEAS, model.LOOP_START, model.LOOP_END,
+                           model.MUSIC_KEY, model.COMMENT, model.MEAS_END,
+                           model.TRACK_END):
+                    continue
+                if len(ev) > 1 and ev[1] > 0xFF:
+                    raise model.RcmError(
+                        f"Track {ti + 1} meas {mi + 1} ST ({ev[1]}) exceeds RCP 8-bit limit (255); save as .g36 instead"
+                    )
+                if cmd < 0x80 and len(ev) > 2 and ev[2] > 0xFF:
+                    raise model.RcmError(
+                        f"Track {ti + 1} meas {mi + 1} GT ({ev[2]}) exceeds RCP 8-bit limit (255); save as .g36 instead"
+                    )
+        if not (-128 <= int(track.st_shift) <= 127):
+            warnings.append(
+                f"Track {ti + 1} st_shift ({track.st_shift}) exceeds RCP signed 8-bit range (-128..127); saved in sidecar"
+            )
+
     out = bytearray(0x0586)
     out[0x00:0x20] = _pad(RCP_HEADER_ID, 32)
-    out[0x20:0x60] = _pad(song.title, 64, b" ")
+    out[0x20:0x60] = _pad(exp_song.title, 64, b" ")
     for i in range(12):
-        line = song.memo_lines[i] if i < len(song.memo_lines) else b""
+        line = exp_song.memo_lines[i] if i < len(exp_song.memo_lines) else b""
         out[0x60 + 28 * i:0x60 + 28 * (i + 1)] = _pad(line, 28, b" ")
-    tb = _clamp(song.time_base, 1, 0xFFFF)
+    tb = _clamp(exp_song.time_base, 1, 0xFFFF)
     out[0x01C0] = tb & 0xFF
-    out[0x01C1] = _clamp(song.tempo, 1, 255)
-    out[0x01C2] = _clamp(song.beat_n, 1, 255)
-    out[0x01C3] = _clamp(song.beat_d, 1, 255)
-    out[0x01C4] = song.key & 0xFF
-    out[0x01C5] = _clamp(song.play_bias, -128, 127) & 0xFF
-    out[0x01C6:0x01D6] = _pad(song.ctrl_names.get("CM6", b""), 16)
-    out[0x01D6:0x01E6] = _pad(song.ctrl_names.get("GSD", b""), 16)
-    n_tracks = len(song.tracks)
-    out[0x01E6] = 0 if (n_tracks == 18 and not song.is_f) else _clamp(n_tracks, 1, 255)
+    out[0x01C1] = _clamp(int(round(exp_song.tempo)), 1, 255)
+    out[0x01C2] = _clamp(exp_song.beat_n, 1, 255)
+    out[0x01C3] = _clamp(exp_song.beat_d, 1, 255)
+    out[0x01C4] = exp_song.key & 0xFF
+    out[0x01C5] = _clamp(exp_song.play_bias, -128, 127) & 0xFF
+    out[0x01C6:0x01D6] = _pad(exp_song.ctrl_names.get("CM6", b""), 16)
+    out[0x01D6:0x01E6] = _pad(exp_song.ctrl_names.get("GSD", b""), 16)
+    n_tracks = len(exp_song.tracks)
+    out[0x01E6] = 0 if (n_tracks == 18 and not exp_song.is_f) else _clamp(n_tracks, 1, 255)
     out[0x01E7] = (tb >> 8) & 0xFF
 
     for i in range(32):
         off = 0x0206 + 16 * i
-        if i < len(song.rhythm_assigns):
-            a = song.rhythm_assigns[i]
+        if i < len(exp_song.rhythm_assigns):
+            a = exp_song.rhythm_assigns[i]
             out[off:off + 14] = _pad(a.get("name", b""), 14, b" ")
             out[off + 14] = a.get("note_no", 0) & 0x7F
             out[off + 15] = a.get("gate_time", 0) & 0xFF
@@ -191,8 +231,8 @@ def export_rcp(song: model.Song, dest_path) -> dict:
 
     for i in range(8):
         off = 0x0406 + 48 * i
-        if i < len(song.user_sysex):
-            memo, data = song.user_sysex[i]
+        if i < len(exp_song.user_sysex):
+            memo, data = exp_song.user_sysex[i]
             out[off:off + 24] = _pad(memo, 24, b" ")
             out[off + 24:off + 48] = _pad(data, 24, b"\xF7")
         else:
@@ -200,7 +240,7 @@ def export_rcp(song: model.Song, dest_path) -> dict:
             out[off + 24:off + 48] = b"\xF7" * 24
 
     total_events = 0
-    for ti, track in enumerate(song.tracks):
+    for ti, track in enumerate(exp_song.tracks):
         recs = _encode_track_records(track, 4)
         size = 44 + 4 * len(recs)
         if size > 0xFFFF:
@@ -225,8 +265,15 @@ def export_rcp(song: model.Song, dest_path) -> dict:
     os.makedirs(parent, exist_ok=True)
     with open(dest, "wb") as fh:
         fh.write(out)
-    result = {"tracks": len(song.tracks), "events": total_events, "path": dest}
-    sc = format_project.save_sidecar(song, dest)
+    result: dict = {
+        "tracks": len(exp_song.tracks),
+        "events": total_events,
+        "path": dest,
+        "legacy": True,
+    }
+    if warnings:
+        result["warnings"] = warnings
+    sc = format_project.save_sidecar(exp_song, dest)
     if sc:
         result["sidecar"] = sc
     return result
@@ -234,6 +281,7 @@ def export_rcp(song: model.Song, dest_path) -> dict:
 
 def export_g36(song: model.Song, dest_path) -> dict:
     """Export `song` as a Come On Music G36 file (6-byte events)."""
+    warnings: list[str] = []
     out = bytearray(0x0C98)
     out[0x00:0x20] = _pad(G36_HEADER_ID, 32)
     out[0x20:0x60] = _pad(song.title, 64, b" ")
@@ -242,7 +290,7 @@ def export_g36(song: model.Song, dest_path) -> dict:
         out[0xA0 + 30 * i:0xA0 + 30 * (i + 1)] = _pad(line, 30, b" ")
     struct.pack_into("<H", out, 0x0208, len(song.tracks))
     struct.pack_into("<H", out, 0x020A, _clamp(song.time_base, 1, 0xFFFF))
-    struct.pack_into("<H", out, 0x020C, _clamp(song.tempo, 1, 0xFFFF))
+    struct.pack_into("<H", out, 0x020C, _clamp(int(round(song.tempo)), 1, 0xFFFF))
     out[0x020E] = _clamp(song.beat_n, 1, 255)
     out[0x020F] = _clamp(song.beat_d, 1, 255)
     out[0x0210] = song.key & 0xFF
@@ -273,6 +321,10 @@ def export_g36(song: model.Song, dest_path) -> dict:
 
     total_events = 0
     for ti, track in enumerate(song.tracks):
+        if not (-128 <= int(track.st_shift) <= 127):
+            warnings.append(
+                f"Track {ti + 1} st_shift ({track.st_shift}) exceeds G36 signed 8-bit range (-128..127); saved in sidecar"
+            )
         recs = _encode_track_records(track, 6)
         size = 46 + 6 * len(recs)
         hdr = bytearray(46)
@@ -294,7 +346,9 @@ def export_g36(song: model.Song, dest_path) -> dict:
     os.makedirs(parent, exist_ok=True)
     with open(dest, "wb") as fh:
         fh.write(out)
-    result = {"tracks": len(song.tracks), "events": total_events, "path": dest}
+    result: dict = {"tracks": len(song.tracks), "events": total_events, "path": dest}
+    if warnings:
+        result["warnings"] = warnings
     sc = format_project.save_sidecar(song, dest)
     if sc:
         result["sidecar"] = sc

@@ -43,6 +43,7 @@ def parse_rcp(buf: bytes):
             b"RCM-PC98V2.0(C)COME ON MUSIC"):
         return None
     song = Song()
+    song.is_g = False
     song.source_format = "rcp"
     song.title = bytes(buf[0x20:0x60])
     song.memo_lines = [bytes(buf[0x60 + 28 * i:0x60 + 28 * (i + 1)])
@@ -394,6 +395,78 @@ def parse_gsd_part_bends(buf: bytes):
     return bends
 
 
+def parse_gsd_part_params(buf: bytes):
+    """Full per-part parameters from a GSD file: {channel: dict}.
+
+    FluidSynth ignores bulk .GSD SysEx dumps, so we extract the patch
+    parameters directly from each 0x7A-byte part block:
+      0x00 bank_msb, 0x01 program, 0x19 volume (CC7), 0x1C pan (CC10;
+      0 means Random in GS and is normalized to 64), 0x21 chorus (CC93),
+      0x22 reverb (CC91), 0x42 bend (64 + semitones).
+    Returns None for an invalid GSD buffer."""
+    if (not buf or len(buf) < 0x0A71
+            or not buf[0x00:0x0D].startswith(b"COME ON MUSIC")
+            or not buf[0x0E:0x1C].startswith(b"GS CONTROL 1.0")):
+        return None
+    part_order = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 10, 11, 12, 13, 14, 15]
+    params = {}
+    for i in range(16):
+        n = part_order[i]  # GS address part number: 0 is part 10 (CH10)
+        ch = 9 if n == 0 else (n - 1 if n < 10 else n)
+        off = 0x0036 + i * 0x7A
+        raw_pan = buf[off + 0x1C] & 0x7F
+        params[ch] = {
+            "bank_msb": buf[off + 0x00] & 0x7F,
+            "program": buf[off + 0x01] & 0x7F,
+            "volume": buf[off + 0x19] & 0x7F,
+            "pan": 64 if raw_pan == 0 else raw_pan,
+            "chorus": buf[off + 0x21] & 0x7F,
+            "reverb": buf[off + 0x22] & 0x7F,
+            "bend": max(0, min(24, buf[off + 0x42] - 64)),
+        }
+    return params
+
+
+def parse_cm6_part_params(buf: bytes, kind: str = "CM6"):
+    """Per-part patch parameters from a CM6 or MTD file: {channel: dict}.
+
+    Reads the 9 MIDI channel assignments from SystemArea (+0x0D..+0x15;
+    values >= 16 mean OFF) and the corresponding 16-byte records from
+    PatchTempArea: grp, num, program (grp*64+num for grp 0/1), bend,
+    reverb_on, level (0..100), and pan (0..14, reversed vs GM).
+    Returns None for an invalid buffer."""
+    pos = _CM6_POS.get(kind)
+    if (pos is None or not buf or len(buf) < pos["total"]
+            or not buf[0x00:0x0D].startswith(b"COME ON MUSIC")
+            or not buf[0x10:0x12].startswith(b"R ")):
+        return None
+    id_str = buf[0x12:0x1A]
+    if not (id_str.startswith(b"MT-32") or id_str.startswith(b"CM-64")):
+        return None
+    la = pos["la"]
+    sa = la["SystemArea"]
+    pa = la["PatchTempArea"]
+    params = {}
+    for p in range(9):
+        ch = buf[sa + 0x0D + p]
+        if ch >= 16:
+            continue
+        rec = buf[pa + p * 16:pa + (p + 1) * 16]
+        grp = int(rec[0])
+        num = int(rec[1])
+        prog = (grp * 64 + num) if grp in (0, 1) else None
+        params[int(ch)] = {
+            "grp": grp,
+            "num": num,
+            "program": prog,
+            "bend": max(0, min(24, int(rec[4]))),
+            "reverb_on": bool(rec[6] & 1),
+            "level": int(rec[8]),
+            "pan": int(rec[9]),
+        }
+    return params
+
+
 def _find_control_file(song_dir: bytes, raw_name: bytes):
     """Find a control file in song_dir (bytes path) for a header name.
 
@@ -438,9 +511,15 @@ def _load_control_files(song: Song, song_path: bytes):
         except OSError as exc:
             song.warnings.append(f"Control file unreadable: {disp}: {exc}")
             continue
+        cm6_kind = None
         if kind == "CM6":
-            sysexs = (convert_cm6_to_sysex(data, "CM6")
-                      or convert_cm6_to_sysex(data, "MTD"))
+            sysexs = convert_cm6_to_sysex(data, "CM6")
+            if sysexs is not None:
+                cm6_kind = "CM6"
+            else:
+                sysexs = convert_cm6_to_sysex(data, "MTD")
+                if sysexs is not None:
+                    cm6_kind = "MTD"
         else:
             sysexs = convert_gsd_to_sysex(data)
         if sysexs is None:
@@ -448,20 +527,30 @@ def _load_control_files(song: Song, song_path: bytes):
                 f"Control file is not a valid {kind} file: {disp} (ignored)")
             continue
         song.ctrl_sysex[kind] = sysexs
-        if kind in ("GSD", "GSD2") and not song.gsd_part_tones:
-            tones = parse_gsd_part_tones(data)
-            if tones:
-                song.gsd_part_tones = tones
-            bends = parse_gsd_part_bends(data)
-            if bends:
-                song.gsd_part_bends = bends
+        if kind == "CM6" and cm6_kind is not None:
+            cparams = parse_cm6_part_params(data, cm6_kind)
+            if cparams:
+                song.cm6_part_params = cparams
+        if kind in ("GSD", "GSD2"):
+            if not song.gsd_part_tones:
+                tones = parse_gsd_part_tones(data)
+                if tones:
+                    song.gsd_part_tones = tones
+            if not song.gsd_part_bends:
+                bends = parse_gsd_part_bends(data)
+                if bends:
+                    song.gsd_part_bends = bends
+            if not song.gsd_part_params:
+                gparams = parse_gsd_part_params(data)
+                if gparams:
+                    song.gsd_part_params = gparams
         if how != "exact":
             song.warnings.append(
                 f"Control file {disp} matched by {how} lookup: "
                 f"{os.path.basename(path).decode('utf-8', errors='replace')}")
 
 
-def load_file(path) -> Song:
+def load_file(path, *, normalize_tb: bool = True) -> Song:
     """Load an RCP/R36/G36 file.  `path` may be str or bytes."""
     path_b = os.fsencode(path)
     with open(path_b, "rb") as fh:
@@ -470,6 +559,8 @@ def load_file(path) -> Song:
     if song is None:
         raise RcmError("Not a Recomposer file (RCP/R36/G36 header not found)")
     song.source_path = os.fsdecode(path_b)
+    song.source_time_base = int(song.time_base)
+    song.tempo = float(song.tempo)
     event_len = 6 if song.is_g else 4
     try:
         for track in song.tracks:
@@ -481,4 +572,9 @@ def load_file(path) -> Song:
         raise
     _load_control_files(song, path_b)
     format_project.load_sidecar(song, song.source_path)
+    if normalize_tb and song.time_base != model.INTERNAL_TIME_BASE:
+        model.rescale_song_time_base(song, model.INTERNAL_TIME_BASE)
+    if song.time_base > 48:
+        song.is_g = True
+    format_project.apply_pending_st_shift_ext(song)
     return song

@@ -17,7 +17,7 @@ from . import format_project, model
 from .model import RcmError, Song, Track
 
 
-def load_file(path) -> Song:
+def load_file(path, *, normalize_tb: bool = True) -> Song:
     path_b = os.fsencode(path)
     try:
         mid = mido.MidiFile(filename=os.fsdecode(path_b))
@@ -30,6 +30,7 @@ def load_file(path) -> Song:
     song.source_path = os.fsdecode(path_b)
     song.source_format = "smf"
     song.time_base = mid.ticks_per_beat or 480
+    song.source_time_base = int(song.time_base)
     song.title = os.path.basename(path_b)
 
     beat_n, beat_d = 4, 4
@@ -159,7 +160,10 @@ def load_file(path) -> Song:
     if tempo_events:
         song.smf_tempo_events = sorted(set(tempo_events))
         if song.smf_tempo_events:
-            song.tempo = round(60_000_000 / song.smf_tempo_events[0][1])
+            song.tempo = round(60_000_000.0 / song.smf_tempo_events[0][1], 3)
     format_project.load_sidecar(song, song.source_path)
+    if normalize_tb and song.time_base != model.INTERNAL_TIME_BASE:
+        model.rescale_song_time_base(song, model.INTERNAL_TIME_BASE)
+    format_project.apply_pending_st_shift_ext(song)
     return song
 

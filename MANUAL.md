@@ -137,10 +137,10 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | キー | 機能 |
 | --- | --- |
 | `1` | 曲タイトル（最大64文字） |
-| `2` | テンポ（`20`–`300` BPM） |
+| `2` | テンポ（`20`–`300` BPM、小数対応 例: `117.5`） |
 | `3` | 拍子（例: `4/4`, `3/4`, `6/8`） |
 | `4` | 調号（例: `C`, `F#m`, `Bb`） |
-| `5` | タイムベース（`24`–`960`、標準 `48` / `480`） |
+| `5` | タイムベース（内部 TB480 固定） |
 | `6` | PlayBias（`-63`〜`63`） |
 | `7` | `AUTO-KEY`（Krumhansl-Schmuckler 法で調号を自動検出・設定） |
 
@@ -150,9 +150,10 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `N` | 新規ソング作成（未保存確認あり） |
 | `L` | ファイルマネージャを開いて `LOAD`（未保存確認あり） |
 | `W` | クイック SMF 書き出し（`.mid`） |
-| `F6` | ファイルマネージャを開いて `SAVE AS`（拡張子 `.mid`/`.rcp`/`.r36`/`.g36` で自動判別） |
-| `F7` | MIDI 出力ポート切替（`0` で `null`、`1`〜 で検出ポート） |
+| `F6` | ファイルマネージャを開いて `SAVE AS`（既定 `.g36`、拡張子 `.g36`/`.mid`/`.rcp`/`.r36` で自動判別） |
+| `F7` | MIDI 出力ポート切替（`0` で `null`、`1`〜 で検出ポート、`s` でシンセプラグイン選択） |
 | `F8` | RCM 固有テーブル編集 |
+| `F9` | シンセプラグイン／プリセット選択（`FluidR3 GM`, `GeneralUser GS`, `TimGM6mb`, 外部プラグイン） |
 
 `F8`（RCM TABLES）の書式:
 - `1`: リズムアサイン（`1`–`32`）— `idx,name,note,gate`（例: `1,Kick,36,1`）
@@ -181,8 +182,8 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 - `Tab`: ファイル一覧 ⇄ ファイル名入力欄のフォーカス切替（`E` でも入力欄へ移動可能）。
 - 一覧フォーカスで `Enter`: フォルダなら開く、ファイルならその名前を入力欄へコピー。
 - ファイル名入力欄で `Enter`: 保存を実行。拡張子によって形式を自動選択します。
-  - `.rcp` / `.r36`: RCP 形式（4バイトイベント）で書き出し
-  - `.g36`: G36 形式（6バイトイベント）で書き出し
+  - `.g36`: G36 形式（6バイトイベント、**既定・推奨**。TB480 そのまま無劣化保存）
+  - `.rcp` / `.r36`: レガシー RCP 形式（TB48 / 4バイトイベント。非10倍数 tick がある場合は劣化警告付き）
   - `.wav` / `.mp3` / `.flac` / `.ogg`: FluidSynth（＋`ffmpeg`）で再生忠実なオーディオをバックグラウンド書き出し（MUTE/SOLO・GM/GS-MAP・PRG上書き・ベンドレンジ反映）
   - その他（`.mid` 等）: SMF 形式で書き出し
 - 既存ファイルに上書きする場合は `y/N` 確認が出ます。
@@ -421,12 +422,12 @@ MCP（Model Context Protocol）経由で、外部 AI エージェントから **
 Mode B（TUI ライブ連携）で使う場合は `args` に `"--ipc", "/tmp/rcm98.sock"` を追加するか、環境変数 `RCM98_IPC_SOCKET` を指定します。
 
 ### 公開ツール一覧（21 ツール）
-- **ソング・履歴**: `song_new`, `song_load`, `song_save`（既定 `overwrite=false`）, `song_info`, `song_config`, `song_history`（`undo`/`redo`）
-- **トラック**: `track_config`, `track_op`（`copy`/`paste`/`clear`/`swap`/`merge`）
+- **ソング・履歴**: `song_new`, `song_load`, `song_save`（既定 `overwrite=false`）, `song_info`（`sections` 含む）, `song_config`（セクションマーカー `section_op`: `list`/`set`/`remove`/`clear`/`import_suno`、一括 `sections`）, `song_history`（`undo`/`redo`）
+- **トラック**: `track_config`, `track_op`（`copy`/`paste`/`clear`/`swap`/`merge`/`compare_takes`/`comp_takes`）
 - **小節・一括書込**: `measure_read`（`compact`/`beats`/`events`）, `measure_write_notes`（制御保持 & ΣST不変）, `measure_op`
-- **イベント・変換**: `event_insert`, `event_edit`, `event_delete`, `transform`
+- **イベント・変換**: `event_insert`, `event_edit`, `event_delete`, `transform`（生 `st`/`gt` および `quantize` グリッドは **TB480** 基準: 四分=480, 十六分=120。`scale_remove` / `scale_snap` / `merge_splits` / `min_duration` / `cleanup` も利用可能。拍ベース `measure_write_notes` は不変）
 - **リズム・テーブル**: `rhythm_matrix`（`read`/`edit`/`add_note`）, `rcm_table`（`rhythm_assign`/`user_sysex`）
-- **再生・書き出し・理論**: `player_transport`, `player_config`, `audio_render`（`.wav`/`.mp3`/`.flac`/`.ogg`、`normalize`、`stems` ステム書き出し）, `theory_analyze`（`detect_key`/`controller_lane`）
+- **再生・書き出し・理論**: `player_transport`（`ab_preview` 含む）, `player_config`（`synth_plugin`/`synth_preset`/`list_synths`/`save_to_song` 含む）, `audio_track_op`（`fit_tempo`, 区間ゲインオートメーション `gain_auto_list`/`gain_auto_add`/`gain_auto_clear`/`suno_rhythm_patch`, 2テイク `compare_takes`/`comp_takes` 含む）, `audio_render`（`.wav`/`.mp3`/`.flac`/`.ogg`、`normalize`、`stems` ステム書き出し、`synth_plugin`/`synth_preset` 指定）, `theory_analyze`（`detect_key`/`controller_lane`/`quality`/`chords`: 小節内2分割 `split_bars="auto"|"none"|"half"`、分数/オンコード `include_slash=True` 既定）
 
 ### 公開リソース（3）
 - `rcm98://song/summary`

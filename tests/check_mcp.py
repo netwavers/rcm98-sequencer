@@ -21,7 +21,7 @@ EXPECTED_TOOLS = {
     "measure_read", "measure_write_notes", "measure_op",
     "event_insert", "event_edit", "event_delete", "transform",
     "rhythm_matrix", "rcm_table",
-    "player_transport", "player_config", "theory_analyze", "audio_track_op", "audio_render",
+    "player_transport", "player_config", "theory_analyze", "audio_track_op", "audio_render", "mixer_op",
 }
 
 
@@ -35,7 +35,7 @@ def test_controller_full_suite():
     ctrl = SessionController(audio_mode="null")
 
     # 1. song_new + song_info + song_config
-    _must_ok(ctrl.song_new(title="MCP_SONG", tracks=18, time_base=48, tempo=128, key="F"), "song_new")
+    _must_ok(ctrl.song_new(title="MCP_SONG", tracks=18, tempo=128, key="F"), "song_new")
     info = _must_ok(ctrl.song_info(), "song_info")
     assert info["title"] == "MCP_SONG"
     assert info["tempo"] == 128
@@ -66,9 +66,9 @@ def test_controller_full_suite():
     # 3. event_insert special controls + note + preserve_controls overwrite
     _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=-1, kind="PROGRAM", st=0, gt=1), "ins PROGRAM")
     _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=0, kind="CONTROL", st=0, gt=7, val1=100), "ins CC7")
-    _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=1, kind="NOTE", pitch="C4", st=48, gt=40, vel=90), "ins C4")
-    _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=2, kind="CHORD", pitch="E4", gt=40, vel=85), "ins E4 chord")
-    _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=3, kind="REST", st=48), "ins rest")
+    _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=1, kind="NOTE", pitch="C4", st=480, gt=400, vel=90), "ins C4")
+    _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=2, kind="CHORD", pitch="E4", gt=400, vel=85), "ins E4 chord")
+    _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=3, kind="REST", st=480), "ins rest")
     _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=4, kind="LOOP_START"), "ins loop start")
     _must_ok(ctrl.event_insert(track=1, meas=1, after_idx=5, kind="LOOP_END", val1=2), "ins loop end")
 

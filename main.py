@@ -12,7 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from rcm98 import format_rcp, format_smf, model  # noqa: E402
+from rcm98 import format_rcp, format_smf, model, synth_plugin  # noqa: E402
 from rcm98.app import run_app  # noqa: E402
 from rcm98.ipc import DEFAULT_IPC_SOCKET  # noqa: E402
 from rcm98.model import RcmError  # noqa: E402
@@ -75,25 +75,40 @@ def main(argv):
         print(__doc__.strip())
         return 2
 
-    # Output selection: FluidSynth (if installed) -> existing port -> null.
+    # Output selection via SynthPlugin host (per-song sidecar -> FluidSynth/FluidR3 -> MIDI port -> null).
+    sm = synth_plugin.SynthManager()
     backend = None
     info = ""
-    proc = None
     gm_translate = False
-    soundfonts = player_mod.find_soundfonts()
-    if player_mod.find_fluidsynth() and soundfonts:
-        backend, proc, info = player_mod.start_fluidsynth(soundfonts[0])
-        # FluidSynth is a GM synth: translate MT-32 songs by default.
-        gm_translate = backend is not None
+    try:
+        plug, preset, cfg, caps = sm.resolve_selection(song)
+        backend, res_info = sm.start_realtime(
+            plug.id, preset.id if preset else None, cfg
+        )
+        info = res_info.get("message", "")
+        gm_translate = synth_plugin.recommended_gm_translate(song, caps)
+    except synth_plugin.SynthPluginError as exc:
+        info = str(exc)
+        backend = None
     if backend is None:
         backend, info2 = player_mod.open_output()
+        is_null = isinstance(backend, player_mod.NullBackend)
+        key = "null" if is_null else "midi_port"
+        if key in sm.registry:
+            sm.set_active_metadata(
+                sm.registry[key], None, {},
+                label_override=backend.name,
+                short_override=("null" if is_null else backend.name[:12]),
+            )
         info = f"{info} {info2}".strip() if info else info2
 
     try:
-        curses.wrapper(run_app, song, backend, info, gm_translate, ipc_socket)
+        curses.wrapper(run_app, song, backend, info, gm_translate, ipc_socket, sm)
     finally:
-        if proc is not None:
-            proc.terminate()
+        try:
+            backend.close()
+        except Exception:
+            pass
     return 0
 
 

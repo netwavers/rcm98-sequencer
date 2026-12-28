@@ -24,16 +24,19 @@ import threading
 import time
 from collections import deque
 
-from . import (ai_assist, audio_to_midi, controller as ctrl_mod, format_project, format_rcp,
+from . import (ai_assist, audio_analysis, audio_to_midi, controller as ctrl_mod, format_project, format_rcp,
                format_rcp_export, format_smf, format_smf_export,
-               ipc as ipc_mod, lane, model, mt32gm,
-               player as player_mod, render as render_mod, rhythm, theory)
-from .instnames import GM_CATEGORIES, GM_NAMES, MT32_NAMES
+               ipc as ipc_mod, lane, mixer as mixer_mod, model, mt32gm,
+               player as player_mod, render as render_mod, rhythm,
+               synth_plugin as synth_plugin_mod, theory)
+from .instnames import GM_CATEGORIES, GM_NAMES, GS_DRUM_KIT_NAMES, MT32_NAMES, drum_kit_name
 from .model import MEAS_END, TRACK_END, key_name, note_name
 from .player import Player
 
-HELP_TRACK = ("F1-5:PLAY Enter:EDIT A:AUD SPC:SOLO D:TRK H:CONF L:LOAD "
-              "F6:SAVE ?:HELP")
+HELP_TRACK = ("F1-5:PLAY Enter:EDIT F:MIX A:AUD SPC:SOLO D:TRK H:CONF L:LOAD "
+              "?:HELP")
+HELP_MIXER = ("LR:FLD +-:ADJ </>:BIG 0-9:NUM T:MUTE SPC:SOLO R:RST PgU/D:PG "
+              "Esc:BACK")
 HELP_EDIT = ("Enter:NOTE SPC:CHORD .:REST /:STEP T:XFORM I:INS "
              "::M-OP J:JMP ?:HELP Esc")
 HELP_MATRIX = ("ARROWS:CELL SPC:HIT 1-3:VEL A:ADD-DRM R:ROLL J:JMP "
@@ -64,11 +67,12 @@ HELP_LINES = [
     ("  T / Space                Toggle MUTE / SOLO (live while playing)", False),
     ("  C / K / S / E / O        Edit CH / KEY+ / ST+ / MEMO / PRG list (ovr)", False),
     ("  B                        Bend range override (AUTO / 1-24, e.g. 2 or 12)", False),
-    ("  D                        Track ops: y:Copy p:Paste c:Clr s/S:Swap m:Mrg", False),
-    ("  H                        Song CONF (Title/Tempo/Beat/Key/TB/Bias/AutoKey)", False),
+    ("  D                        Track ops: y/p/c/s/m/k/q + x:COMP 2-take", False),
+    ("  V / [ / ]                Toggle chord lane / Scroll chord bars prev/next", False),
+    ("  H                        Song CONF (Title/Tempo/Beat/Key/AutoKey/8:SEC)", False),
     ("  N / L                    New blank song / File manager LOAD (.rcp/.g36/.mid)", False),
     ("  W / F6                   Quick SMF export / File manager SAVE AS", False),
-    ("  F7 / F8                  MIDI output port / RCM tables (Rhythm, UsrExc)", False),
+    ("  F7 / F8 / F9             MIDI port (s:Synth) / RCM tables / Synth picker", False),
     ("", False),
     ("EDIT SCREEN (LIST / PIANO ROLL / CONTROLLER LANE)", True),
     ("  Up / Down / Left / Right Move event / Move field (NOTE/ST/GT/VEL)", False),
@@ -96,14 +100,24 @@ HELP_LINES = [
     ("  R / J / : / Esc          Piano roll / Jump measure / Measure ops / Back", False),
     ("", False),
     ("AUDIO TRACKS (A1, A2...)", True),
-    ("  A (Track screen)         Add audio file / Import stem dir / Off / Latency", False),
+    ("  X (Track screen)         A/B preview cycle: Audio / MIDI / Both / Off", False),
+    ("  A (Track screen)         Add audio / Import dir / Off / Latency / Fit BPM", False),
     ("  T / Space / E / K / O    MUTE / SOLO / Name / Gain(dB) / Pan (on A-row)", False),
     ("  S / + / - / D            Clip offset(ms) / Gain +/-1dB / Delete or clip+", False),
     ("  Enter (Audio Edit)       Waveform view + numeric clip editor", False),
     ("  LR / UD / +/- / </>      Select field / clip / Adjust small or big step", False),
-    ("  Enter / N / A / X        Edit field / Audition / Add clip / Delete clip", False),
+    ("  Enter / N / A / X / G    Edit / Audition / Clip+ / Del / Gain Auto", False),
     ("  C (Audio / D->m)         Audio->MIDI (Auto/BasicPitch/Mono/Drums/ImpMid)", False),
+    ("  D->g / D->x              Stem gain auto (Suno patch) / 2-take comp", False),
     ("  [ ] / PgUp/Dn / Z / Esc  Zoom measures / Scroll window / Wide / Back", False),
+    ("", False),
+    ("MIXER SCREEN (F / Tab from Track screen)", True),
+    ("  Up / Down / PgUp / PgDn  Select channel (MIDI/Audio/MASTER) / Page", False),
+    ("  Left / Right             Select field (VOL/PAN/LOW/MID/HI/REV/CHO)", False),
+    ("  + / - / < / >            Small / Big step (live while playing)", False),
+    ("  0-9 / . / Enter          Direct numeric input (PAN: L25/R50/C/-1..1)", False),
+    ("  T / Space / r / R        MUTE / SOLO / Reset field / Reset channel", False),
+    ("  F1-F5 / U / Ctrl+R / Esc Transport / Undo / Redo / Back to Track", False),
 ]
 
 _PITCH_CLASS = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
@@ -195,10 +209,10 @@ def _event_label(event, key_sig=None):
 
 class App:
     def __init__(self, stdscr, song, backend, backend_info, gm_translate=False,
-                 ipc_socket=None):
+                 ipc_socket=None, synth_manager=None):
         self.win = stdscr
         self.song = song
-        self.player = Player(song, backend, gm_translate=gm_translate)
+        self.player = Player(song, backend, gm_translate=gm_translate, synth_manager=synth_manager)
         self.backend_info = backend_info
         self._ipc = None
         self._controller = None
@@ -220,6 +234,7 @@ class App:
         self.help_scroll = 0
         self._fb = None                # File browser state (LOAD / SAVE AS)
         self._inst_picker = None       # Instrument picker overlay (GM/MT-32)
+        self._synth_picker = None      # Synth plugin picker overlay (F9 / F7->s)
         self._ai_busy = False          # Background AI generation flag
         self._ai_gen = 0               # Generation token for cancellation
         self._ai_cancel = None         # threading.Event for active subprocess
@@ -233,6 +248,14 @@ class App:
         self._render_result = None     # ("ok", dict) | ("err", str)
         self._a2m_busy = False         # Background Audio->MIDI flag
         self._a2m_result = None        # ("ok", dict) | ("err", str)
+        self._fit_busy = False         # Background tempo/offset fit flag
+        self._fit_result = None        # ("ok", dict) | ("err", str)
+        self._fit_pending = None       # Pending fit result awaiting confirmation
+        self.ab_preview = model.AbPreview()
+        self.show_chords = False       # Phase 6: per-bar chord lane toggle
+        self.chord_view_meas = 0       # First bar shown when stopped (0-based)
+        self._chord_rev = 0            # Invalidated on song mutation
+        self._chord_cache = None       # (rev, key, [chord_label, ...])
         self.rhythm_override = None    # None=auto (drum CH), else bool
         self.cell_note = None          # rhythm matrix cursor: instrument
         self.cell_step = 0             # rhythm matrix cursor: step
@@ -251,6 +274,10 @@ class App:
         self.audio_view_meas = 0
         self.audio_zoom_meas = 4
         self._audio_dur_cache = {}     # {resolved_path: float | None}
+        self.mixer_row = 0             # MIDI 0..N-1 | Audio N..N+M-1 | Master N+M
+        self.mixer_field = "vol"       # vol | pan | low | mid | hi | rev | cho
+        self.mixer_page = 0
+        self._mixer_status_until = 0.0
         self._pending = deque()
         self.status = backend_info
         if song.warnings:
@@ -278,6 +305,7 @@ class App:
                 curses.init_pair(1, curses.COLOR_CYAN, -1)
                 curses.init_pair(2, curses.COLOR_GREEN, -1)
                 curses.init_pair(3, curses.COLOR_YELLOW, -1)
+                curses.init_pair(4, curses.COLOR_RED, -1)
             except curses.error:
                 pass
 
@@ -302,6 +330,7 @@ class App:
                 self._poll_ai_result()
                 self._poll_render_result()
                 self._poll_a2m_result()
+                self._poll_fit_result()
                 self._draw()
                 key = self._read_key()
                 if key != -1:
@@ -310,9 +339,7 @@ class App:
             if self._ipc is not None:
                 self._ipc.close()
                 self._ipc = None
-            self.player.stop()
-            self.player.audio_engine.close()
-            self.player.backend.close()
+            self.player.close()
 
     def _poll_ipc(self):
         if self._ipc is None or self._controller is None:
@@ -334,6 +361,23 @@ class App:
         else:
             self.status = f"RENDER FAILED: {payload}"
 
+    @staticmethod
+    def _format_quality_short(q: dict | None) -> str:
+        if not q:
+            return ""
+        parts = [f"{q.get('note_count', 0)}n"]
+        oos = q.get("out_of_scale_ratio")
+        if oos is not None:
+            parts.append(f"OOS:{oos * 100.0:.1f}%")
+        dk = q.get("detected_key")
+        ks = q.get("key_score")
+        if dk:
+            parts.append(f"Key:{dk}({ks:.2f})" if ks is not None else f"Key:{dk}")
+        sc = q.get("split_candidate_count")
+        if sc:
+            parts.append(f"Spl:{sc}")
+        return " ".join(parts)
+
     def _poll_a2m_result(self):
         if self._a2m_result is None:
             return
@@ -345,13 +389,80 @@ class App:
             audio_to_midi.apply_transcription_result(self.song, payload)
             self.player.refresh()
             self.dirty = True
+            q_txt = self._format_quality_short(payload.get("quality"))
+            q_suf = f" | {q_txt}" if q_txt else ""
             self.status = (
-                f"A2M DONE [{payload['backend']}]: "
-                f"{payload['notes']} notes -> TRK {payload['target_track']} "
-                f"(CH{payload['midi_ch']})"
+                f"A2M [{payload['backend']}] -> TRK{payload['target_track']} "
+                f"(CH{payload['midi_ch']}){q_suf}"
             )
         else:
             self.status = f"A2M FAILED: {payload}"
+
+    def _poll_fit_result(self):
+        if self._fit_result is None:
+            return
+        status_kind, payload = self._fit_result
+        self._fit_result = None
+        self._fit_busy = False
+        if status_kind == "ok":
+            self._fit_pending = payload
+            self._open_menu("confirm_fit_tempo")
+        else:
+            self.status = f"FIT TEMPO FAILED: {payload}"
+
+    def _start_fit_tempo_job(self, audio_idx: int | None = None, clip_idx: int = 0):
+        if self._fit_busy:
+            self.status = "FIT TEMPO already running..."
+            return
+        if not self.song.audio_tracks:
+            self.status = "FIT TEMPO: add an audio track first"
+            return
+        song_snap = copy.deepcopy(self.song)
+        cache = self.player.audio_engine.cache
+        label = f"A{audio_idx + 1}" if audio_idx is not None else "mix"
+        self._fit_busy = True
+        self.status = f"FIT TEMPO analyzing {label}..."
+
+        def _worker():
+            try:
+                res = audio_analysis.fit_song_tempo(
+                    song_snap,
+                    audio_track_idx=audio_idx,
+                    clip_idx=clip_idx,
+                    cache=cache,
+                )
+                self._fit_result = ("ok", res)
+            except Exception as exc:
+                self._fit_result = ("err", str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _cycle_ab_preview(self):
+        if not self.song.audio_tracks:
+            self.status = "A/B PREVIEW: add an audio track first"
+            return
+        if self.on_audio_track:
+            ai, _at = self._cur_audio_track()
+            ai_arg, mi_arg = ai, None
+        else:
+            ai_arg, mi_arg = None, self.track_idx
+        nxt_map = {"off": "audio", "audio": "midi", "midi": "both", "both": "restore"}
+        target_mode = nxt_map.get(self.ab_preview.mode, "audio")
+        try:
+            st = self.ab_preview.apply(
+                self.song, target_mode, audio_idx=ai_arg, midi_idx=mi_arg
+            )
+        except ValueError as exc:
+            self.status = f"A/B: {exc}"
+            return
+        if self.player.state == "playing":
+            self.player.sync_mute_solo()
+        if not st["active"]:
+            self.status = "A/B PREVIEW: OFF (MUTE/SOLO restored)"
+        else:
+            a_lbl = f"A{st['audio_track']}" if st["audio_track"] else "-"
+            m_lbl = f"TRK{st['track']}" if st["track"] else "-"
+            self.status = f"A/B PREVIEW [{st['mode'].upper()}]: {a_lbl} vs {m_lbl} (X:next)"
 
     def _start_a2m_job(self, audio_idx: int, clip_idx: int = 0, mode: str = "auto"):
         if self._a2m_busy:
@@ -507,10 +618,14 @@ class App:
             self._draw_ai_preview(rows, cols)
         elif self._inst_picker is not None:
             self._draw_inst_picker(rows, cols)
+        elif self._synth_picker is not None:
+            self._draw_synth_picker(rows, cols)
         elif self._fb is not None:
             self._draw_file_browser(rows, cols)
         elif self.screen == "track":
             self._draw_track_screen(rows, cols)
+        elif self.screen == "mixer":
+            self._draw_mixer_screen(rows, cols)
         elif self.screen == "audio_edit":
             self._draw_audio_edit_screen(rows, cols)
         else:
@@ -685,19 +800,159 @@ class App:
             self._ai_preview = None
             self.status = f"AI OVERWROTE TRK{dst + 1} ({w} meas, {n} notes, controls kept)"
 
-    # -- Instrument list picker overlay (GM / MT-32 0-127) ----------------
+    # -- Synth plugin picker overlay (F9 / F7->s) -------------------------
+    def _open_synth_picker(self):
+        sm = self.player.synth_manager
+        sm.refresh()
+        rows_list = []
+        active_idx = 0
+        for entry in sm.catalog():
+            pid = entry["id"]
+            if entry["presets"]:
+                for pr in entry["presets"]:
+                    is_act = (pid == sm.active_plugin_id and pr["id"] == sm.active_preset_id)
+                    if is_act:
+                        active_idx = len(rows_list)
+                    rows_list.append({
+                        "kind": "plugin",
+                        "plugin_id": pid,
+                        "preset_id": pr["id"],
+                        "label": f"{entry['name']} / {pr['name']}",
+                        "badges": pr["badges"],
+                        "available": bool(pr["available"]),
+                        "reason": pr.get("reason", ""),
+                        "active": is_act,
+                    })
+            elif pid == "midi_port":
+                ports = player_mod.list_output_ports()
+                for p in ports:
+                    is_act = (pid == sm.active_plugin_id and sm.active_config.get("port") == p)
+                    if is_act:
+                        active_idx = len(rows_list)
+                    rows_list.append({
+                        "kind": "midi_port",
+                        "plugin_id": "midi_port",
+                        "preset_id": p,
+                        "label": f"MIDI Port / {p}",
+                        "badges": entry["badges"],
+                        "available": True,
+                        "reason": "",
+                        "active": is_act,
+                    })
+            elif pid == "null":
+                is_act = (sm.active_plugin_id == "null")
+                if is_act:
+                    active_idx = len(rows_list)
+                rows_list.append({
+                    "kind": "null",
+                    "plugin_id": "null",
+                    "preset_id": None,
+                    "label": "Null (No Sound)",
+                    "badges": "SILENT",
+                    "available": True,
+                    "reason": "",
+                    "active": is_act,
+                })
+        self._synth_picker = {"items": rows_list, "idx": active_idx, "scroll": 0}
+        self.status = "SYNTH PICKER: Up/Down=select Enter=activate Esc=close"
+
+    def _draw_synth_picker(self, rows, cols):
+        pk = self._synth_picker
+        items = pk["items"]
+        hdr = f" SYNTH PLUGINS ({len(items)}) -- Active: {self.player.synth_manager.active_label}"
+        _put(self.win, 0, 0, _pad_cols(hdr, cols), curses.A_REVERSE, rows, cols)
+        _put(self.win, 1, 0,
+             f" {'*':1} {'SYNTH / PRESET':<34} {'CAPABILITIES':<24} {'STATUS':<8}",
+             curses.A_BOLD, rows, cols)
+        list_top = 2
+        list_h = max(1, rows - 4)
+        idx = max(0, min(pk["idx"], max(0, len(items) - 1)))
+        pk["idx"] = idx
+        if idx < pk["scroll"]:
+            pk["scroll"] = idx
+        elif idx >= pk["scroll"] + list_h:
+            pk["scroll"] = idx - list_h + 1
+        scroll = pk["scroll"]
+        for vi in range(list_h):
+            ri = scroll + vi
+            if ri >= len(items):
+                break
+            it = items[ri]
+            mark = "*" if it["active"] else " "
+            lbl = _pad_cols(it["label"], 34)
+            bdg = _pad_cols(it["badges"], 24)
+            st = "OK" if it["available"] else "UNAVAIL"
+            line = f" {mark} {lbl} {bdg} {st:<8}"
+            attr = curses.A_REVERSE if ri == idx else (curses.A_DIM if not it["available"] else 0)
+            _put(self.win, list_top + vi, 0, line, attr, rows, cols)
+        cur_reason = items[idx]["reason"] if (items and not items[idx]["available"]) else ""
+        if cur_reason:
+            self.status = f"UNAVAILABLE: {cur_reason}"
+        self._draw_status(rows, cols, "Up/Down:SELECT Enter:ACTIVATE Esc:CANCEL")
+
+    def _handle_synth_picker_key(self, key):
+        pk = self._synth_picker
+        items = pk["items"]
+        if key in (27, curses.KEY_F9):
+            self._synth_picker = None
+            self.status = "SYNTH PICKER closed"
+            return
+        if not items:
+            self._synth_picker = None
+            return
+        if key == curses.KEY_UP:
+            pk["idx"] = max(0, pk["idx"] - 1)
+        elif key == curses.KEY_DOWN:
+            pk["idx"] = min(len(items) - 1, pk["idx"] + 1)
+        elif key in (curses.KEY_ENTER, 10, 13):
+            it = items[pk["idx"]]
+            if not it["available"]:
+                self.status = f"Cannot activate: {it['reason'] or 'unavailable'}"
+                return
+            self._synth_picker = None
+            try:
+                if it["kind"] == "midi_port":
+                    self._push_undo("switch synth midi_port")
+                    msg = self.player.switch_output(it["preset_id"])
+                    synth_plugin_mod.set_song_synth(self.song, "midi_port", it["preset_id"])
+                    self.dirty = True
+                    self.status = msg
+                else:
+                    self._push_undo(f"switch synth {it['plugin_id']}")
+                    res = self.player.switch_synth(
+                        it["plugin_id"], it["preset_id"], save_to_song=True
+                    )
+                    self.dirty = True
+                    warn = res.get("warnings") or []
+                    self.status = (
+                        f"{res['message']} [WARN: {warn[0]}]" if warn else res["message"]
+                    )
+            except synth_plugin_mod.SynthPluginError as exc:
+                self.status = f"SYNTH SWITCH FAILED: {exc}"
+
+    # -- Instrument list picker overlay (GM / MT-32 / DRUM 0-127) ---------
     def _open_inst_picker(self, mode, *, ch=0, initial_prog=0,
                           track_idx=0, measure_idx=0, event_idx=0):
-        use_mt32 = (
-            mode not in ("override", "track_prg")
-            and bool(self.song_is_mt32)
-            and not self.player.gm_translate
-        )
+        pk_ch = max(0, min(15, int(ch)))
+        if pk_ch == mt32gm.DRUM_CHANNEL:
+            bank_mode = "drum"
+        elif mode == "override":
+            bank_mode = (
+                "mt32" if (self.song_is_mt32 and not self.player.gm_translate)
+                else "gm"
+            )
+        elif self.song_is_mt32 and self.player.gm_translate:
+            bank_mode = "mt32_gm"
+        elif self.song_is_mt32:
+            bank_mode = "mt32"
+        else:
+            bank_mode = "gm"
         prog = max(0, min(127, int(initial_prog)))
         self._inst_picker = {
             "mode": mode,              # "event_edit" | "event_insert" | "override" | "track_prg"
-            "ch": max(0, min(15, int(ch))),
-            "use_mt32": use_mt32,
+            "ch": pk_ch,
+            "bank_mode": bank_mode,    # "gm" | "mt32" | "mt32_gm" | "drum"
+            "use_mt32": bank_mode in ("mt32", "mt32_gm"),
             "query": "",
             "idx": prog,
             "list_h": 20,
@@ -705,34 +960,47 @@ class App:
             "measure_idx": int(measure_idx),
             "event_idx": int(event_idx),
         }
-        names = MT32_NAMES if use_mt32 else GM_NAMES
-        self.status = f"INSTRUMENT LIST: {prog} {names[prog]} (Tab=audition, Enter=select)"
+        lbl = self._format_program_label(
+            pk_ch, prog, is_override=(mode == "override"), compact=False
+        )
+        self.status = f"INSTRUMENT LIST: {prog} {lbl} (Tab=audition, Enter=select)"
 
     def _inst_picker_items(self, pk):
-        names = MT32_NAMES if pk["use_mt32"] else GM_NAMES
+        bank_mode = pk.get("bank_mode", "mt32" if pk.get("use_mt32") else "gm")
         q = pk["query"].strip().lower()
+        if bank_mode == "drum":
+            out = []
+            for i in range(128):
+                name = drum_kit_name(i)
+                if not q or q in name.lower() or q in str(i):
+                    out.append((i, name))
+            return out
+        if bank_mode == "mt32_gm":
+            out = []
+            for i in range(128):
+                mapped = mt32gm.MT32_TO_GM[i]
+                mt_name = MT32_NAMES[i]
+                gm_name = GM_NAMES[mapped]
+                if (not q or q in mt_name.lower() or q in gm_name.lower()
+                        or q in str(i) or q in str(mapped)):
+                    out.append((i, f"{mt_name} -> {gm_name}"))
+            return out
+        names = MT32_NAMES if bank_mode == "mt32" else GM_NAMES
         if not q:
             return [(i, names[i]) for i in range(128)]
-        out = []
-        for i, name in enumerate(names):
-            if q in name.lower() or q in str(i):
-                out.append((i, name))
-        return out
+        return [
+            (i, name) for i, name in enumerate(names)
+            if q in name.lower() or q in str(i)
+        ]
 
-    def _audition_program(self, ch, prog, use_mt32=False):
-        send_prog = prog
-        if use_mt32:
-            send_prog = mt32gm.map_program(ch, prog)
-        try:
-            self.player.backend.send(
-                mido_msg := __import__("mido").Message(
-                    "program_change", channel=ch, program=send_prog & 0x7F
-                )
-            )
-            _ = mido_msg
-        except Exception:
-            pass
-        self.player.play_note(ch, 60, 100, dur=0.35)
+    def _audition_program(self, ch, prog, bank_mode="gm", track_idx=None):
+        send_prog = (
+            mt32gm.map_program(ch, prog) if bank_mode == "mt32_gm" else int(prog) & 0x7F
+        )
+        note = 36 if ch == mt32gm.DRUM_CHANNEL else 60
+        self.player.play_note(
+            ch, note, 100, dur=0.35, track_idx=track_idx, program=send_prog
+        )
 
     def _draw_inst_picker(self, rows, cols):
         pk = self._inst_picker
@@ -741,7 +1009,13 @@ class App:
             "OVERRIDE" if pk["mode"] == "override" else
             "EDIT PRG" if pk["mode"] == "event_edit" else "INS PRG"
         )
-        bank_lbl = "MT-32" if pk["use_mt32"] else "GM"
+        bank_mode = pk.get("bank_mode", "mt32" if pk.get("use_mt32") else "gm")
+        bank_lbl = {
+            "gm": "GM",
+            "mt32": "MT-32",
+            "mt32_gm": "MT-32->GM",
+            "drum": "DRUM",
+        }[bank_mode]
         items = self._inst_picker_items(pk)
         if items:
             pk["idx"] = max(0, min(pk["idx"], len(items) - 1))
@@ -755,8 +1029,15 @@ class App:
 
         if items:
             sel_prog, sel_name = items[pk["idx"]]
-            cat = "" if pk["use_mt32"] else f"[{GM_CATEGORIES[sel_prog // 8]}] "
-            sub = f" {cat}PRG {sel_prog:>3}: {sel_name}"
+            if bank_mode == "gm":
+                sub = f" [{GM_CATEGORIES[sel_prog // 8]}] PRG {sel_prog:>3}: {sel_name}"
+            elif bank_mode == "mt32_gm":
+                lbl = self._format_program_label(
+                    pk["ch"], sel_prog, is_override=False, compact=False
+                )
+                sub = f" PRG {sel_prog:>3}: {lbl}"
+            else:
+                sub = f" PRG {sel_prog:>3}: {sel_name}"
         else:
             sub = " (no matching instrument)"
         sub = sub + " " * max(0, cols - len(sub))
@@ -799,6 +1080,7 @@ class App:
 
     def _handle_inst_picker_key(self, key):
         pk = self._inst_picker
+        bank_mode = pk.get("bank_mode", "mt32" if pk.get("use_mt32") else "gm")
         items = self._inst_picker_items(pk)
         list_h = max(1, pk.get("list_h", 20))
         if items:
@@ -820,12 +1102,15 @@ class App:
             if not items:
                 self.status = "No matching instrument"
                 return
-            prog, name = items[pk["idx"]]
+            prog, _name = items[pk["idx"]]
             mode = pk["mode"]
             self._inst_picker = None
             if mode == "override":
                 self.player.set_override(pk["ch"], prog)
-                self.status = f"PRG OVERRIDE CH{pk['ch'] + 1} -> {prog} {name}"
+                lbl = self._format_program_label(
+                    pk["ch"], prog, is_override=True, compact=False
+                )
+                self.status = f"PRG OVERRIDE CH{pk['ch'] + 1} -> {prog} {lbl}"
             elif mode == "track_prg":
                 self._set_track_program(pk["track_idx"], prog)
             else:
@@ -836,11 +1121,14 @@ class App:
                     track.measures.append([])
                 mi = max(0, min(pk["measure_idx"], len(track.measures) - 1))
                 measure = track.measures[mi]
+                lbl = self._format_program_label(
+                    pk["ch"], prog, is_override=False, compact=False
+                )
                 if mode == "event_edit" and 0 <= pk["event_idx"] < len(measure):
                     self._push_undo("edit PROGRAM")
                     model.set_event_field(self.song, track, mi, pk["event_idx"], "gt", prog)
                     self._after_edit(track)
-                    self.status = f"PROGRAM -> {prog} {name}"
+                    self.status = f"PROGRAM -> {prog} {lbl}"
                 else:
                     after = pk["event_idx"] if measure else -1
                     self._push_undo("insert PROGRAM")
@@ -849,7 +1137,7 @@ class App:
                     self._after_edit(track)
                     self.event_idx = at
                     self.field = "gt"
-                    self.status = f"Inserted [PROGRAM {prog}] {name}"
+                    self.status = f"Inserted [PROGRAM {prog}] {lbl}"
             return
 
         if key == curses.KEY_DOWN and items:
@@ -879,15 +1167,25 @@ class App:
         if key == 9 or (key == 32 and not pk["query"]):  # Tab (or Space when filter empty)
             if items:
                 prog, name = items[pk["idx"]]
-                self._audition_program(pk["ch"], prog, use_mt32=pk["use_mt32"])
+                self._audition_program(
+                    pk["ch"], prog, bank_mode=bank_mode, track_idx=pk["track_idx"]
+                )
                 self.status = f"AUDITION CH{pk['ch'] + 1}: {prog} {name}"
             return
         if pk["mode"] in ("override", "track_prg") and key == 15:  # Ctrl+O -> temp override
             if items:
-                prog, name = items[pk["idx"]]
-                self.player.set_override(pk["ch"], prog)
+                prog, _name = items[pk["idx"]]
+                ovr_prog = (
+                    mt32gm.map_program(pk["ch"], prog)
+                    if bank_mode == "mt32_gm"
+                    else prog
+                )
+                self.player.set_override(pk["ch"], ovr_prog)
+                lbl = self._format_program_label(
+                    pk["ch"], ovr_prog, is_override=True, compact=False
+                )
                 self._inst_picker = None
-                self.status = f"PRG OVERRIDE CH{pk['ch'] + 1} -> {prog} {name}"
+                self.status = f"PRG OVERRIDE CH{pk['ch'] + 1} -> {ovr_prog} {lbl}"
             return
         if pk["mode"] in ("override", "track_prg") and (
             key == curses.KEY_DC or (not pk["query"] and key in (ord("c"), ord("C")))
@@ -897,12 +1195,24 @@ class App:
             self.status = f"PRG OVERRIDE CH{pk['ch'] + 1} cleared"
             return
         if not pk["query"] and key == ord("[") and items:
-            cur_cat = items[pk["idx"]][0] // 8
-            pk["idx"] = max(0, (cur_cat - 1) * 8)
+            if bank_mode == "drum":
+                kits = sorted(GS_DRUM_KIT_NAMES.keys())
+                cur_prog = items[pk["idx"]][0]
+                prev_k = max((k for k in kits if k < cur_prog), default=kits[0])
+                pk["idx"] = prev_k
+            else:
+                cur_cat = items[pk["idx"]][0] // 8
+                pk["idx"] = max(0, (cur_cat - 1) * 8)
             return
         if not pk["query"] and key == ord("]") and items:
-            cur_cat = items[pk["idx"]][0] // 8
-            pk["idx"] = min(len(items) - 1, (cur_cat + 1) * 8)
+            if bank_mode == "drum":
+                kits = sorted(GS_DRUM_KIT_NAMES.keys())
+                cur_prog = items[pk["idx"]][0]
+                next_k = min((k for k in kits if k > cur_prog), default=kits[-1])
+                pk["idx"] = next_k
+            else:
+                cur_cat = items[pk["idx"]][0] // 8
+                pk["idx"] = min(len(items) - 1, (cur_cat + 1) * 8)
             return
         if key in (curses.KEY_BACKSPACE, 127, 8):
             pk["query"] = pk["query"][:-1]
@@ -933,7 +1243,7 @@ class App:
             select_name = ""
         if not os.path.isdir(start_dir):
             start_dir = os.getcwd()
-        def_name = os.path.basename(self._default_export_path()) if mode == "save" else ""
+        def_name = os.path.basename(self._default_save_path()) if mode == "save" else ""
         self._fb = {
             "mode": mode,                   # "load" | "save" | "audio_file" | "audio_clip" | "audio_dir"
             "dir": start_dir,
@@ -1312,18 +1622,22 @@ class App:
         title = song.title_text() or "(no title)"
         if self.dirty:
             title += " *"
-        right = (f"TB:{song.time_base} TEMPO:{song.tempo} "
+        right = (f"TB:{song.time_base} TEMPO:{model.format_tempo(song.tempo)} "
                  f"KEY:{key_name(song.key)} {song.beat_n}/{song.beat_d}")
         _put(self.win, 0, 0, f" RCM98  {title}", curses.A_REVERSE, rows, cols)
         _put(self.win, 0, max(0, cols - len(right) - 1), right,
              curses.A_REVERSE, rows, cols)
         state = self.player.state.upper()
         tick = int(self.player.current_tick())
-        out_name = self.player.backend.name
-        if "fluid" in out_name.lower():
-            out_name = "FluidSynth"
-        elif len(out_name) > 16:
-            out_name = out_name[:15] + "…"
+        out_name = self.player.synth_manager.active_short_label
+        if not out_name or out_name == "null":
+            raw_name = self.player.backend.name
+            if "fluid" in raw_name.lower():
+                out_name = "FluidSynth"
+            elif "null" in raw_name.lower():
+                out_name = "null"
+            else:
+                out_name = raw_name[:15] + "…" if len(raw_name) > 16 else raw_name
         info = (f" OUT:{out_name} {state} T:{tick}"
                 f"/{self.player.total_ticks} M:{self.song.max_measures()}")
         if self.player.gm_translate:
@@ -1350,6 +1664,9 @@ class App:
             info += f" LOOP:{la + 1}-{lb + 1}"
         if self.player.metronome:
             info += " CLICK"
+        if self.ab_preview.active:
+            lbl = {"audio": "AUD", "midi": "MID", "both": "A+B"}.get(self.ab_preview.mode, "ON")
+            info += f" AB:{lbl}"
         _put(self.win, 1, 0, info, 0, rows, cols)
 
     def _draw_status(self, rows, cols, help_text):
@@ -1402,23 +1719,66 @@ class App:
         t_shift = exp.start_time if skip else 0
         return max(0.0, self.player.tick_to_seconds(max(0, tick - t_shift)))
 
-    def _track_initial_program(self, track):
-        for m in track.measures:
+    def _format_program_label(self, ch, prog, *, is_override=False, compact=False):
+        prog = int(prog) & 0x7F
+        if ch == mt32gm.DRUM_CHANNEL:
+            return drum_kit_name(prog)
+        if is_override:
+            return (
+                MT32_NAMES[prog]
+                if (self.song_is_mt32 and not self.player.gm_translate)
+                else GM_NAMES[prog]
+            )
+        if self.song_is_mt32:
+            if self.player.gm_translate:
+                mapped = mt32gm.map_program(ch, prog)
+                if compact:
+                    return f"{MT32_NAMES[prog]}->{GM_NAMES[mapped]}"
+                return f"{MT32_NAMES[prog]} -> {mapped} {GM_NAMES[mapped]}"
+            return MT32_NAMES[prog]
+        return GM_NAMES[prog]
+
+    def _track_initial_program_with_source(self, track):
+        if track.measures:
+            for ev in track.measures[0]:
+                if ev[0] in (model.PROGRAM, model.BANK_PRG, model.BANK_PRG_L) and len(ev) > 2:
+                    return ev[2] & 0x7F, "event"
+        if track.ch_no >= 0:
+            if self.song_is_mt32:
+                p = (getattr(self.song, "cm6_part_params", None) or {}).get(track.ch_no)
+                if p and p.get("program") is not None:
+                    return int(p["program"]) & 0x7F, "cm6"
+            else:
+                p = (getattr(self.song, "gsd_part_params", None) or {}).get(track.ch_no)
+                if p:
+                    return int(p["program"]) & 0x7F, "gsd"
+                t = (getattr(self.song, "gsd_part_tones", None) or {}).get(track.ch_no)
+                if t is not None:
+                    return int(t) & 0x7F, "gsd"
+        for m in track.measures[1:]:
             for ev in m:
                 if ev[0] in (model.PROGRAM, model.BANK_PRG, model.BANK_PRG_L) and len(ev) > 2:
-                    return ev[2] & 0x7F
-        return None
+                    return ev[2] & 0x7F, "event"
+        return None, None
+
+    def _track_initial_program(self, track):
+        return self._track_initial_program_with_source(track)[0]
 
     def _track_prg_display(self, track):
         ovr = self.player.program_overrides.get(track.ch_no)
         if ovr is not None:
-            return f"*{ovr:>3} {GM_NAMES[ovr]}"
-        prg = self._track_initial_program(track)
+            lbl = self._format_program_label(
+                track.ch_no, ovr, is_override=True, compact=True
+            )
+            return f"*{ovr:>3} {lbl}"
+        prg, src = self._track_initial_program_with_source(track)
         if prg is None:
             return "DRUMS" if track.ch_no == mt32gm.DRUM_CHANNEL else "---"
-        names = (MT32_NAMES if (self.song_is_mt32 and not self.player.gm_translate)
-                 else GM_NAMES)
-        return f"{prg:>3} {names[prg]}"
+        prefix = "g" if src == "gsd" else ("c" if src == "cm6" else "")
+        lbl = self._format_program_label(
+            track.ch_no, prg, is_override=False, compact=True
+        )
+        return f"{prefix}{prg:>3} {lbl}"
 
     def _set_track_program(self, track_idx, prog):
         if not (0 <= track_idx < len(self.song.tracks)):
@@ -1427,13 +1787,21 @@ class App:
         prog = max(0, min(127, int(prog)))
         self._push_undo(f"set TRK{track_idx + 1} PRG {prog}")
         found = None
-        for mi, m in enumerate(track.measures):
-            for ei, ev in enumerate(m):
+        if track.measures:
+            for ei, ev in enumerate(track.measures[0]):
                 if ev[0] in (model.PROGRAM, model.BANK_PRG, model.BANK_PRG_L) and len(ev) > 2:
-                    found = (mi, ei)
+                    found = (0, ei)
                     break
-            if found is not None:
-                break
+        if found is None:
+            _ip, src = self._track_initial_program_with_source(track)
+            if src not in ("gsd", "cm6"):
+                for mi, m in enumerate(track.measures[1:], start=1):
+                    for ei, ev in enumerate(m):
+                        if ev[0] in (model.PROGRAM, model.BANK_PRG, model.BANK_PRG_L) and len(ev) > 2:
+                            found = (mi, ei)
+                            break
+                    if found is not None:
+                        break
         if found is not None:
             model.set_event_field(self.song, track, found[0], found[1], "gt", prog)
         else:
@@ -1443,17 +1811,674 @@ class App:
         if track.ch_no >= 0:
             self.player.set_override(track.ch_no, None)
         self._after_edit(track)
-        self.status = f"TRK{track_idx + 1} PRG -> {prog} {GM_NAMES[prog]}"
+        lbl = self._format_program_label(
+            track.ch_no, prog, is_override=False, compact=False
+        )
+        self.status = f"TRK{track_idx + 1} PRG -> {prog} {lbl}"
 
     # ------------------------------------------------------------------
+    def _invalidate_chords(self):
+        self._chord_rev += 1
+        self._chord_cache = None
+
+    def _get_chord_labels(self):
+        if self._chord_cache is not None and self._chord_cache[0] == self._chord_rev:
+            return self._chord_cache[1], self._chord_cache[2]
+        res = theory.detect_song_chords(self.song)
+        labels = [m["chord"] for m in res["measures"]]
+        self._chord_cache = (self._chord_rev, res["key"], labels)
+        return res["key"], labels
+
+    def _draw_chord_lane(self, y, rows, cols):
+        key_str, labels = self._get_chord_labels()
+        prefix = f" CHORDS [{key_str}]: "
+        if not labels:
+            _put(self.win, y, 0, prefix + "(empty)", curses.A_BOLD, rows, cols)
+            return
+        max_m = len(labels)
+        cur_m = None
+        if self.player.state == "playing":
+            exp = self.player.expanded
+            offsets = getattr(exp, "measure_offsets", None) or []
+            if offsets:
+                rel = max(0.0, self.player.current_tick() - exp.start_time)
+                idx = 0
+                for i, off in enumerate(offsets):
+                    if off <= rel:
+                        idx = i
+                    else:
+                        break
+                cur_m = min(idx, max_m - 1)
+                start_m = max(0, (cur_m // 8) * 8)
+            else:
+                start_m = min(self.chord_view_meas, max(0, max_m - 1))
+        else:
+            self.chord_view_meas = max(0, min(self.chord_view_meas, max(0, max_m - 1)))
+            start_m = self.chord_view_meas
+
+        avail = max(8, cols - len(prefix) - 1)
+        vis_slice = labels[start_m:min(max_m, start_m + 8)]
+        has_split = any(" -> " in lbl for lbl in vis_slice)
+        min_cell_w = 11 if has_split else 9
+        n_bars = min(8, max_m - start_m, max(4, avail // min_cell_w))
+        if cur_m is not None and n_bars > 0 and cur_m >= start_m + n_bars:
+            start_m = max(0, min((cur_m // n_bars) * n_bars, max_m - n_bars))
+        n_bars = max(1, min(n_bars, max_m - start_m))
+        cell_w = max(min_cell_w, avail // n_bars)
+        n_bars = min(n_bars, max(1, avail // cell_w))
+
+        base_attr = curses.color_pair(1) if curses.has_colors() else curses.A_BOLD
+        _put(self.win, y, 0, prefix, curses.A_BOLD | base_attr, rows, cols)
+        x = len(prefix)
+        for k in range(n_bars):
+            mi = start_m + k
+            disp_lbl = labels[mi].replace(" -> ", "→")
+            txt = f"|{mi + 1}:{disp_lbl}"
+            cell = _pad_cols(txt, cell_w)
+            attr = (curses.A_REVERSE | curses.A_BOLD) if (cur_m is not None and mi == cur_m) else base_attr
+            _put(self.win, y, x, cell, attr, rows, cols)
+            x += cell_w
+        if x < cols:
+            _put(self.win, y, x, "|", base_attr, rows, cols)
+
+    # -- Mixer screen (80x25 vertical list, audio-return meters) ----------
+    def _mixer_total_channel_rows(self) -> int:
+        return len(self.song.tracks) + len(self.song.audio_tracks)
+
+    def _mixer_master_row(self) -> int:
+        return self._mixer_total_channel_rows()
+
+    def _mixer_row_kind(self, row_idx: int) -> tuple[str, int]:
+        n_m = len(self.song.tracks)
+        n_a = len(self.song.audio_tracks)
+        if 0 <= row_idx < n_m:
+            return ("midi", row_idx)
+        if n_m <= row_idx < n_m + n_a:
+            return ("audio", row_idx - n_m)
+        return ("master", 0)
+
+    def _mixer_valid_fields(self, kind: str) -> tuple[str, ...]:
+        if kind == "midi":
+            return ("vol", "pan", "low", "mid", "hi", "rev", "cho")
+        if kind == "audio":
+            return ("vol", "pan", "low", "mid", "hi")
+        return ("vol", "low", "mid", "hi")
+
+    def _mixer_fix_cursor(self) -> None:
+        max_row = self._mixer_master_row()
+        self.mixer_row = max(0, min(self.mixer_row, max_row))
+        kind, _idx = self._mixer_row_kind(self.mixer_row)
+        valid = self._mixer_valid_fields(kind)
+        if self.mixer_field not in valid:
+            self.mixer_field = valid[0]
+
+    def _open_mixer_screen(self) -> None:
+        n_m = len(self.song.tracks)
+        if self.on_audio_track and self.song.audio_tracks:
+            self.mixer_row = n_m + min(self.audio_track_idx, len(self.song.audio_tracks) - 1)
+        elif n_m > 0:
+            self.mixer_row = min(self.track_idx, n_m - 1)
+        else:
+            self.mixer_row = self._mixer_master_row()
+        self._mixer_fix_cursor()
+        self.screen = "mixer"
+        self._mixer_status_until = 0.0
+
+    def _draw_mixer_bar(self, y: int, x: int, rows: int, cols: int,
+                        *, gain_db: float, is_playing: bool,
+                        peak_db: float, measured: bool) -> None:
+        """Draw 14-cell fader or meter bar with NO space runs (VTE/Ptyxis ECH-safe)."""
+        w = 14
+        has_c = curses.has_colors()
+        dim = curses.A_DIM
+        if not is_playing:
+            # Fader mode: -60..+12 dB -> 0..14 cells, 0 dB tick at index 11
+            norm = max(0.0, min(1.0, (float(gain_db) + 60.0) / 72.0))
+            filled = int(round(norm * w))
+            zero_pos = 11
+            c_cyan = curses.color_pair(1) if has_c else curses.A_BOLD
+            _put(self.win, y, x, "[", 0, rows, cols)
+            for i in range(w):
+                if i == zero_pos:
+                    _put(self.win, y, x + 1 + i, "|", curses.A_BOLD, rows, cols)
+                elif i < filled:
+                    _put(self.win, y, x + 1 + i, "=", c_cyan, rows, cols)
+                else:
+                    _put(self.win, y, x + 1 + i, "·", dim, rows, cols)
+            _put(self.win, y, x + 1 + w, "]", 0, rows, cols)
+            return
+
+        # Playing -> Peak meter mode: -60..0 dBFS -> 0..14 cells
+        norm = max(0.0, min(1.0, (float(peak_db) + 60.0) / 60.0))
+        filled = int(round(norm * w))
+        if not measured:
+            # Estimated MIDI meter (distinct brackets + dim ':' glyphs)
+            _put(self.win, y, x, "~", dim, rows, cols)
+            if filled > 0:
+                _put(self.win, y, x + 1, ":" * filled, dim, rows, cols)
+            if filled < w:
+                _put(self.win, y, x + 1 + filled, "·" * (w - filled), dim, rows, cols)
+            _put(self.win, y, x + 1 + w, "~", dim, rows, cols)
+            return
+
+        # Measured meter: green [0..9), yellow [9..12), red [12..14) as independent segments
+        c_green = curses.color_pair(2) if has_c else curses.A_BOLD
+        c_yellow = curses.color_pair(3) if has_c else curses.A_BOLD
+        c_red = curses.color_pair(4) if has_c else curses.A_BOLD
+        _put(self.win, y, x, "[", 0, rows, cols)
+        g_end = min(filled, 9)
+        if g_end > 0:
+            _put(self.win, y, x + 1, "█" * g_end, c_green, rows, cols)
+        if filled > 9:
+            y_end = min(filled, 12)
+            _put(self.win, y, x + 1 + 9, "█" * (y_end - 9), c_yellow, rows, cols)
+        if filled > 12:
+            _put(self.win, y, x + 1 + 12, "█" * (filled - 12), c_red, rows, cols)
+        if filled < w:
+            _put(self.win, y, x + 1 + filled, "·" * (w - filled), dim, rows, cols)
+        _put(self.win, y, x + 1 + w, "]", 0, rows, cols)
+
+    def _mixer_detail_line(self, kind: str, idx: int) -> str:
+        if kind == "midi" and 0 <= idx < len(self.song.tracks):
+            t = self.song.tracks[idx]
+            tm = t.mix
+            cc = model.extract_track_initial_cc(t)
+            cc7_s = f"CC7={cc['cc7']}" if cc["cc7"] is not None else "CC7=--"
+            cc10_s = f"CC10={cc['cc10']}" if cc["cc10"] is not None else "CC10=--"
+            cc91_s = f"{tm.reverb_send}" if tm.reverb_send is not None else (
+                f"{cc['cc91']}*" if cc["cc91"] is not None else "--"
+            )
+            cc93_s = f"{tm.chorus_send}" if tm.chorus_send is not None else (
+                f"{cc['cc93']}*" if cc["cc93"] is not None else "--"
+            )
+            nm = t.memo_text()[:10]
+            return (
+                f"SEL TRK{idx + 1:>2} {nm} VOL {tm.gain_db:+.1f}dB({cc7_s}) "
+                f"PAN {mixer_mod.fmt_pan(tm.pan)}({cc10_s}) "
+                f"REV {cc91_s} CHO {cc93_s}"
+            )
+        if kind == "audio" and 0 <= idx < len(self.song.audio_tracks):
+            at = self.song.audio_tracks[idx]
+            nm = at.name[:12]
+            return (
+                f"SEL A{idx + 1} {nm} VOL {at.gain_db:+.1f}dB "
+                f"PAN {mixer_mod.fmt_pan(at.pan)} "
+                f"EQ {at.eq.low_db:+.1f}/{at.eq.mid_db:+.1f}/{at.eq.high_db:+.1f}dB "
+                f"(REV/CHO --)"
+            )
+        mm = self.song.master_mix
+        return (
+            f"SEL MASTER  VOL {mm.gain_db:+.1f}dB  "
+            f"EQ {mm.eq.low_db:+.1f}/{mm.eq.mid_db:+.1f}/{mm.eq.high_db:+.1f}dB "
+            f"(200Hz/1kHz/4kHz)"
+        )
+
+    def _draw_mixer_row(self, y: int, rows: int, cols: int,
+                        row_idx: int, kind: str, idx: int,
+                        *, is_playing: bool, meters: dict, measured_midi: bool) -> None:
+        sel = (row_idx == self.mixer_row)
+        row_attr = curses.A_BOLD if sel else 0
+        if kind == "midi":
+            t = self.song.tracks[idx]
+            tm = t.mix
+            lbl = f"{idx + 1:>3}"
+            name = _pad_cols(t.memo_text() or (f"CH{t.ch_no + 1}" if t.ch_no >= 0 else "---"), 9)
+            if t.solo and t.muted:
+                ms = "S-MT"
+            elif t.solo:
+                ms = "SOLO"
+            elif t.muted:
+                ms = "MUTE"
+            else:
+                ms = "PLAY"
+            gain_db = float(tm.gain_db)
+            pan_s = f"{mixer_mod.fmt_pan(float(tm.pan)):>4}"
+            eq = tm.eq
+            rev_s = f"{tm.reverb_send:>3}" if tm.reverb_send is not None else " --"
+            cho_s = f"{tm.chorus_send:>3}" if tm.chorus_send is not None else " --"
+            peak_db = float(meters["midi"].get(idx, mixer_mod.METER_FLOOR_DB))
+            bar_meas = measured_midi
+        elif kind == "audio":
+            at = self.song.audio_tracks[idx]
+            lbl = f"A{idx + 1}"
+            lbl = f"{lbl:>3}"
+            name = _pad_cols(at.name or f"Audio{idx + 1}", 9)
+            if at.solo and at.muted:
+                ms = "S-MT"
+            elif at.solo:
+                ms = "SOLO"
+            elif at.muted:
+                ms = "MUTE"
+            else:
+                ms = "PLAY"
+            gain_db = float(at.gain_db)
+            pan_s = f"{mixer_mod.fmt_pan(float(at.pan)):>4}"
+            eq = at.eq
+            rev_s = " --"
+            cho_s = " --"
+            peak_db = float(meters["audio"].get(idx, mixer_mod.METER_FLOOR_DB))
+            bar_meas = True
+        else:
+            mm = self.song.master_mix
+            lbl = "MST"
+            name = _pad_cols("MASTER", 9)
+            ms = "----"
+            gain_db = float(mm.gain_db)
+            pan_s = " ---"
+            eq = mm.eq
+            rev_s = " --"
+            cho_s = " --"
+            ml, mr = meters.get("master", (mixer_mod.METER_FLOOR_DB, mixer_mod.METER_FLOOR_DB))
+            peak_db = float(max(ml, mr))
+            bar_meas = True
+
+        prefix = f" {lbl} {name} {ms:4}"
+        _put(self.win, y, 0, prefix, (curses.A_REVERSE if sel else 0), rows, cols)
+        self._draw_mixer_bar(
+            y, 20, rows, cols,
+            gain_db=gain_db, is_playing=is_playing,
+            peak_db=peak_db, measured=bar_meas,
+        )
+
+        # Numeric columns aligned to header (cols 37..72)
+        def _fld_attr(fname: str) -> int:
+            if sel and self.mixer_field == fname:
+                return curses.A_REVERSE | curses.A_BOLD
+            return row_attr
+
+        _put(self.win, y, 37, f"{gain_db:+5.1f}", _fld_attr("vol"), rows, cols)
+        _put(self.win, y, 43, pan_s, _fld_attr("pan"), rows, cols)
+        _put(self.win, y, 48, f"{float(eq.low_db):+5.1f}", _fld_attr("low"), rows, cols)
+        _put(self.win, y, 54, f"{float(eq.mid_db):+5.1f}", _fld_attr("mid"), rows, cols)
+        _put(self.win, y, 60, f"{float(eq.high_db):+5.1f}", _fld_attr("hi"), rows, cols)
+        _put(self.win, y, 66, rev_s, _fld_attr("rev"), rows, cols)
+        _put(self.win, y, 70, cho_s, _fld_attr("cho"), rows, cols)
+
+    def _draw_mixer_screen(self, rows, cols):
+        self._mixer_fix_cursor()
+        song = self.song
+        n_ch = self._mixer_total_channel_rows()
+        list_top = 3
+        list_h = max(1, rows - 7)  # y=3..rows-5 (18 rows on 80x25)
+        total_pages = max(1, (n_ch + list_h - 1) // list_h)
+        kind_cur, idx_cur = self._mixer_row_kind(self.mixer_row)
+        if kind_cur != "master":
+            self.mixer_page = self.mixer_row // list_h
+        self.mixer_page = max(0, min(self.mixer_page, total_pages - 1))
+
+        # Row 0: Reverse title bar with [M1/2]
+        title = (song.title_text() or "(no title)") + (" *" if self.dirty else "")
+        page_tag = f" [M{self.mixer_page + 1}/{total_pages}] "
+        right = f"TB:{song.time_base} TEMPO:{model.format_tempo(song.tempo)}{page_tag}"
+        _put(self.win, 0, 0, f" RCM98 MIXER  {title}", curses.A_REVERSE, rows, cols)
+        _put(self.win, 0, max(0, cols - len(right) - 1), right, curses.A_REVERSE, rows, cols)
+
+        # Row 1: Output / transport / meter mode
+        has_ret = self.player.has_audio_return()
+        out_name = self.player.synth_manager.active_short_label or "null"
+        ret_tag = "RET" if has_ret else "EST"
+        state = self.player.state.upper()
+        is_playing = (self.player.state == "playing")
+        mode_tag = (
+            ("METER[MEAS]" if has_ret else "METER[EST]")
+            if is_playing
+            else "FADER"
+        )
+        info = f" OUT:{out_name}[{ret_tag}] {state} MODE:{mode_tag} EQ:200/1k/4k"
+        _put(self.win, 1, 0, info, 0, rows, cols)
+
+        # Row 2: Column header
+        hdr = " TRK NAME      M/S  FADER / METER    VOL   PAN  LOW   MID   HI   REV CHO"
+        _put(self.win, 2, 0, hdr, curses.A_BOLD, rows, cols)
+
+        meters = self.player.audio_engine.get_meters() if is_playing else {
+            "measured": has_ret, "midi": {}, "audio": {},
+            "master": (mixer_mod.METER_FLOOR_DB, mixer_mod.METER_FLOOR_DB),
+        }
+        start = self.mixer_page * list_h
+        for vi in range(list_h):
+            ri = start + vi
+            if ri >= n_ch:
+                break
+            rk, ridx = self._mixer_row_kind(ri)
+            self._draw_mixer_row(
+                list_top + vi, rows, cols, ri, rk, ridx,
+                is_playing=is_playing, meters=meters, measured_midi=has_ret,
+            )
+
+        # Fixed MASTER section
+        sep_y = rows - 4
+        mst_y = rows - 3
+        sep_lbl = "----MASTER"
+        sep_fill = "-" * max(0, cols - len(sep_lbl) - 1)
+        sep_attr = (curses.A_BOLD | curses.color_pair(1)) if curses.has_colors() else curses.A_BOLD
+        _put(self.win, sep_y, 0, sep_lbl + sep_fill, sep_attr, rows, cols)
+        self._draw_mixer_row(
+            mst_y, rows, cols, self._mixer_master_row(), "master", 0,
+            is_playing=is_playing, meters=meters, measured_midi=has_ret,
+        )
+
+        # Row rows-2: transient status or rich selected-row detail
+        detail = (
+            self.status
+            if (self._input is not None or self._menu is not None or time.monotonic() < self._mixer_status_until)
+            else self._mixer_detail_line(kind_cur, idx_cur)
+        )
+        _put(self.win, rows - 2, 0, " " + (detail or ""),
+             curses.color_pair(3) if curses.has_colors() else 0, rows, cols)
+        _put(self.win, rows - 1, 0, " " + HELP_MIXER, curses.A_DIM, rows, cols)
+
+    def _mixer_nudge(self, sign: int, big: bool) -> None:
+        kind, idx = self._mixer_row_kind(self.mixer_row)
+        fld = self.mixer_field
+        label = f"mixer {kind} {idx + 1} {fld}"
+        self._push_undo(label)
+        if kind == "midi":
+            tr = self.song.tracks[idx]
+            obj_gain, obj_pan, obj_eq = tr.mix, tr.mix, tr.mix.eq
+            if fld == "vol":
+                step = 3.0 if big else 0.5
+                obj_gain.gain_db = round(max(-60.0, min(12.0, obj_gain.gain_db + sign * step)), 1)
+                msg = f"TRK{idx + 1} VOL -> {obj_gain.gain_db:+.1f}dB"
+            elif fld == "pan":
+                step = 0.25 if big else 0.05
+                obj_pan.pan = round(max(-1.0, min(1.0, obj_pan.pan + sign * step)), 2)
+                msg = f"TRK{idx + 1} PAN -> {mixer_mod.fmt_pan(obj_pan.pan)}"
+            elif fld in ("low", "mid", "hi"):
+                attr = {"low": "low_db", "mid": "mid_db", "hi": "high_db"}[fld]
+                step = 3.0 if big else 1.0
+                nv = round(max(-12.0, min(12.0, getattr(obj_eq, attr) + sign * step)), 1)
+                setattr(obj_eq, attr, nv)
+                msg = f"TRK{idx + 1} {fld.upper()} -> {nv:+.1f}dB"
+            elif fld == "rev":
+                step = 24 if big else 8
+                cur = 40 if tr.mix.reverb_send is None else tr.mix.reverb_send
+                tr.mix.reverb_send = max(0, min(127, cur + sign * step))
+                msg = f"TRK{idx + 1} REV -> {tr.mix.reverb_send}"
+            elif fld == "cho":
+                step = 24 if big else 8
+                cur = 0 if tr.mix.chorus_send is None else tr.mix.chorus_send
+                tr.mix.chorus_send = max(0, min(127, cur + sign * step))
+                msg = f"TRK{idx + 1} CHO -> {tr.mix.chorus_send}"
+            else:
+                self.undo_stack.undo(self.song)
+                return
+        elif kind == "audio":
+            at = self.song.audio_tracks[idx]
+            if fld == "vol":
+                step = 3.0 if big else 0.5
+                at.gain_db = round(max(-60.0, min(12.0, at.gain_db + sign * step)), 1)
+                msg = f"A{idx + 1} VOL -> {at.gain_db:+.1f}dB"
+            elif fld == "pan":
+                step = 0.25 if big else 0.05
+                at.pan = round(max(-1.0, min(1.0, at.pan + sign * step)), 2)
+                msg = f"A{idx + 1} PAN -> {mixer_mod.fmt_pan(at.pan)}"
+            elif fld in ("low", "mid", "hi"):
+                attr = {"low": "low_db", "mid": "mid_db", "hi": "high_db"}[fld]
+                step = 3.0 if big else 1.0
+                nv = round(max(-12.0, min(12.0, getattr(at.eq, attr) + sign * step)), 1)
+                setattr(at.eq, attr, nv)
+                msg = f"A{idx + 1} {fld.upper()} -> {nv:+.1f}dB"
+            else:
+                self.undo_stack.undo(self.song)
+                return
+        else:
+            mm = self.song.master_mix
+            if fld == "vol":
+                step = 3.0 if big else 0.5
+                mm.gain_db = round(max(-60.0, min(12.0, mm.gain_db + sign * step)), 1)
+                msg = f"MASTER VOL -> {mm.gain_db:+.1f}dB"
+            elif fld in ("low", "mid", "hi"):
+                attr = {"low": "low_db", "mid": "mid_db", "hi": "high_db"}[fld]
+                step = 3.0 if big else 1.0
+                nv = round(max(-12.0, min(12.0, getattr(mm.eq, attr) + sign * step)), 1)
+                setattr(mm.eq, attr, nv)
+                msg = f"MASTER {fld.upper()} -> {nv:+.1f}dB"
+            else:
+                self.undo_stack.undo(self.song)
+                return
+        self.dirty = True
+        self.status = msg
+        self._mixer_status_until = time.monotonic() + 2.0
+
+    def _mixer_reset(self, *, whole_channel: bool) -> None:
+        kind, idx = self._mixer_row_kind(self.mixer_row)
+        fld = self.mixer_field
+        self._push_undo(f"mixer reset {kind}")
+        if kind == "midi":
+            tr = self.song.tracks[idx]
+            if whole_channel:
+                tr.mix = model.TrackMix()
+                msg = f"TRK{idx + 1} MIX reset"
+            elif fld == "vol":
+                tr.mix.gain_db = 0.0
+                msg = f"TRK{idx + 1} VOL -> +0.0dB"
+            elif fld == "pan":
+                tr.mix.pan = 0.0
+                msg = f"TRK{idx + 1} PAN -> C"
+            elif fld == "low":
+                tr.mix.eq.low_db = 0.0
+                msg = f"TRK{idx + 1} LOW -> +0.0dB"
+            elif fld == "mid":
+                tr.mix.eq.mid_db = 0.0
+                msg = f"TRK{idx + 1} MID -> +0.0dB"
+            elif fld == "hi":
+                tr.mix.eq.high_db = 0.0
+                msg = f"TRK{idx + 1} HI -> +0.0dB"
+            elif fld == "rev":
+                tr.mix.reverb_send = None
+                msg = f"TRK{idx + 1} REV -> song"
+            else:
+                tr.mix.chorus_send = None
+                msg = f"TRK{idx + 1} CHO -> song"
+        elif kind == "audio":
+            at = self.song.audio_tracks[idx]
+            if whole_channel:
+                at.gain_db = 0.0
+                at.pan = 0.0
+                at.eq = model.Eq3Band()
+                msg = f"A{idx + 1} MIX reset"
+            elif fld == "vol":
+                at.gain_db = 0.0
+                msg = f"A{idx + 1} VOL -> +0.0dB"
+            elif fld == "pan":
+                at.pan = 0.0
+                msg = f"A{idx + 1} PAN -> C"
+            elif fld == "low":
+                at.eq.low_db = 0.0
+                msg = f"A{idx + 1} LOW -> +0.0dB"
+            elif fld == "mid":
+                at.eq.mid_db = 0.0
+                msg = f"A{idx + 1} MID -> +0.0dB"
+            else:
+                at.eq.high_db = 0.0
+                msg = f"A{idx + 1} HI -> +0.0dB"
+        else:
+            mm = self.song.master_mix
+            if whole_channel:
+                self.song.master_mix = model.MasterMix()
+                msg = "MASTER MIX reset"
+            elif fld == "vol":
+                mm.gain_db = 0.0
+                msg = "MASTER VOL -> +0.0dB"
+            elif fld == "low":
+                mm.eq.low_db = 0.0
+                msg = "MASTER LOW -> +0.0dB"
+            elif fld == "mid":
+                mm.eq.mid_db = 0.0
+                msg = "MASTER MID -> +0.0dB"
+            else:
+                mm.eq.high_db = 0.0
+                msg = "MASTER HI -> +0.0dB"
+        self.dirty = True
+        self.status = msg
+        self._mixer_status_until = time.monotonic() + 2.0
+
+    def _mixer_cur_field_str(self, kind: str, idx: int, fld: str) -> str:
+        if kind == "midi":
+            tm = self.song.tracks[idx].mix
+            if fld == "vol":
+                return f"{tm.gain_db:.1f}"
+            if fld == "pan":
+                return mixer_mod.fmt_pan(tm.pan)
+            if fld == "low":
+                return f"{tm.eq.low_db:.1f}"
+            if fld == "mid":
+                return f"{tm.eq.mid_db:.1f}"
+            if fld == "hi":
+                return f"{tm.eq.high_db:.1f}"
+            if fld == "rev":
+                return "" if tm.reverb_send is None else str(tm.reverb_send)
+            return "" if tm.chorus_send is None else str(tm.chorus_send)
+        if kind == "audio":
+            at = self.song.audio_tracks[idx]
+            if fld == "vol":
+                return f"{at.gain_db:.1f}"
+            if fld == "pan":
+                return mixer_mod.fmt_pan(at.pan)
+            if fld == "low":
+                return f"{at.eq.low_db:.1f}"
+            if fld == "mid":
+                return f"{at.eq.mid_db:.1f}"
+            return f"{at.eq.high_db:.1f}"
+        mm = self.song.master_mix
+        if fld == "vol":
+            return f"{mm.gain_db:.1f}"
+        if fld == "low":
+            return f"{mm.eq.low_db:.1f}"
+        if fld == "mid":
+            return f"{mm.eq.mid_db:.1f}"
+        return f"{mm.eq.high_db:.1f}"
+
+    def _handle_mixer_key(self, key):
+        rows, _cols = self.win.getmaxyx()
+        list_h = max(1, rows - 7)
+        n_ch = self._mixer_total_channel_rows()
+        total_pages = max(1, (n_ch + list_h - 1) // list_h)
+        max_row = self._mixer_master_row()
+        if key in (ord("m"), ord("M")):
+            self.player.play(0)
+            self.status = "PLAY"
+            self._mixer_status_until = time.monotonic() + 1.5
+            return
+        if key in (ord("p"), ord("P")):
+            self._play_from_measure(self.measure_idx)
+            self._mixer_status_until = time.monotonic() + 1.5
+            return
+        if key in (27, 9):  # Esc / Tab -> back to track screen
+            self.screen = "track"
+            self.status = "TRACK SCREEN"
+            return
+        if key == curses.KEY_DOWN:
+            self.mixer_row = min(max_row, self.mixer_row + 1)
+            self._mixer_fix_cursor()
+            return
+        if key == curses.KEY_UP:
+            self.mixer_row = max(0, self.mixer_row - 1)
+            self._mixer_fix_cursor()
+            return
+        if key in (curses.KEY_NPAGE, 14):  # PgDn / Ctrl+N
+            self.mixer_page = min(total_pages - 1, self.mixer_page + 1)
+            target = self.mixer_page * list_h
+            if target < n_ch:
+                self.mixer_row = target
+                self._mixer_fix_cursor()
+            return
+        if key in (curses.KEY_PPAGE, 2):  # PgUp / Ctrl+B
+            self.mixer_page = max(0, self.mixer_page - 1)
+            target = self.mixer_page * list_h
+            if target < n_ch:
+                self.mixer_row = target
+                self._mixer_fix_cursor()
+            return
+        kind, idx = self._mixer_row_kind(self.mixer_row)
+        valid = self._mixer_valid_fields(kind)
+        if key == curses.KEY_RIGHT:
+            fi = valid.index(self.mixer_field) if self.mixer_field in valid else 0
+            self.mixer_field = valid[(fi + 1) % len(valid)]
+            return
+        if key == curses.KEY_LEFT:
+            fi = valid.index(self.mixer_field) if self.mixer_field in valid else 0
+            self.mixer_field = valid[(fi - 1) % len(valid)]
+            return
+        if key in (ord("+"), ord("=")):
+            self._mixer_nudge(1, False)
+            return
+        if key in (ord("-"), ord("_")):
+            self._mixer_nudge(-1, False)
+            return
+        if key == ord(">"):
+            self._mixer_nudge(1, True)
+            return
+        if key == ord("<"):
+            self._mixer_nudge(-1, True)
+            return
+        if key == ord("r"):
+            self._mixer_reset(whole_channel=False)
+            return
+        if key == ord("R"):
+            self._mixer_reset(whole_channel=True)
+            return
+        if key in (ord("t"), ord("T")):
+            if kind == "midi":
+                t = self.song.tracks[idx]
+                self._push_undo(f"mixer mute TRK{idx + 1}")
+                t.mode ^= 1
+                if self.player.state == "playing":
+                    self.player.sync_mute_solo()
+                self.dirty = True
+                self.status = f"TRK{idx + 1} {'MUTE' if t.muted else 'PLAY'}"
+                self._mixer_status_until = time.monotonic() + 2.0
+            elif kind == "audio":
+                at = self.song.audio_tracks[idx]
+                self._push_undo(f"mixer mute A{idx + 1}")
+                at.muted = not at.muted
+                if self.player.state == "playing":
+                    self.player.sync_mute_solo()
+                self.dirty = True
+                self.status = f"A{idx + 1} {'MUTE' if at.muted else 'PLAY'}"
+                self._mixer_status_until = time.monotonic() + 2.0
+            return
+        if key == 32:  # Space -> SOLO
+            if kind == "midi":
+                t = self.song.tracks[idx]
+                self._push_undo(f"mixer solo TRK{idx + 1}")
+                t.solo = not t.solo
+                if self.player.state == "playing":
+                    self.player.sync_mute_solo()
+                self.dirty = True
+                self.status = f"TRK{idx + 1} {'SOLO ON' if t.solo else 'SOLO OFF'}"
+                self._mixer_status_until = time.monotonic() + 2.0
+            elif kind == "audio":
+                at = self.song.audio_tracks[idx]
+                self._push_undo(f"mixer solo A{idx + 1}")
+                at.solo = not at.solo
+                if self.player.state == "playing":
+                    self.player.sync_mute_solo()
+                self.dirty = True
+                self.status = f"A{idx + 1} {'SOLO ON' if at.solo else 'SOLO OFF'}"
+                self._mixer_status_until = time.monotonic() + 2.0
+            return
+        if key in (curses.KEY_ENTER, 10, 13):
+            buf = self._mixer_cur_field_str(kind, idx, self.mixer_field)
+            self._start_input("mix_val", buf=buf, mix_kind=kind, mix_idx=idx, mix_field=self.mixer_field)
+            return
+        if 32 <= key < 127 and chr(key) in "0123456789.lLrRcC":
+            self._start_input("mix_val", buf=chr(key), mix_kind=kind, mix_idx=idx, mix_field=self.mixer_field)
+            return
+
     def _draw_track_screen(self, rows, cols):
         self._draw_header(rows, cols)
+        hdr_y = 2
+        if self.show_chords:
+            self._draw_chord_lane(2, rows, cols)
+            hdr_y = 3
         memo_w = 22 if cols <= 84 else min(30, cols - 58)
         prg_w = max(6, cols - (39 + memo_w))
         header = (f" {'TRK':>3} {'MODE':4} {'CH':>3} {'ST+':>4} {'KEY':>4}  "
                   f"{'MEMO':<{memo_w}} {'SIZE':>6} {'MEAS':>4} {'PRG':<{prg_w}}")
-        _put(self.win, 2, 0, header, curses.A_BOLD, rows, cols)
-        list_top = 3
+        _put(self.win, hdr_y, 0, header, curses.A_BOLD, rows, cols)
+        list_top = hdr_y + 1
         list_h = max(0, rows - 2 - list_top)
         tracks = self.song.tracks
         atracks = self.song.audio_tracks
@@ -1553,9 +2578,11 @@ class App:
             mode = "MUTE"
         else:
             mode = "PLAY"
+        auto_cnt = len(getattr(at, "gain_automation", None) or [])
+        auto_txt = f" AUTO:{auto_cnt}" if auto_cnt else ""
         head = (f" A{ai + 1} [{at.name[:20]}] {mode} "
                 f"GAIN:{at.gain_db:+.1f}dB PAN:{self._fmt_pan(at.pan)} "
-                f"OFF:{self.song.audio_offset_ms:+.0f}ms ZOOM:{self.audio_zoom_meas}M")
+                f"OFF:{self.song.audio_offset_ms:+.0f}ms ZOOM:{self.audio_zoom_meas}M{auto_txt}")
         _put(self.win, 2, 0, head, curses.A_BOLD, rows, cols)
 
         body_top = 3
@@ -1676,13 +2703,14 @@ class App:
                  msg, curses.A_DIM, rows, cols)
 
         # Measure axis
+        sec_starts = {s.meas: s.name for s in (getattr(self.song, "sections", None) or [])}
         axis = ["-"] * gw
         for m in range(m0, m1 + 1):
             t = self._meas_to_sec(m)
             pos = int(round((t - win_start) / win_dur * gw))
             if 0 <= pos < gw:
                 axis[pos] = "|"
-                tag = f"M{m + 1}"
+                tag = f"M{m + 1}:{sec_starts[m][:6]}" if m in sec_starts else f"M{m + 1}"
                 for k, ch in enumerate(tag):
                     if pos + 1 + k < gw:
                         axis[pos + 1 + k] = ch
@@ -1760,10 +2788,17 @@ class App:
                    else f"ΣST:{total_st}/{nominal}")
         step_txt = f" STEP:{self.step_preset[0]}" if self.step_preset else ""
         aud_txt = " AUD" if self.auto_audition else ""
+        chord_txt = ""
+        if self.show_chords:
+            _ck, _cl = self._get_chord_labels()
+            if 0 <= self.measure_idx < len(_cl):
+                chord_txt = f" [{_cl[self.measure_idx]}]"
+        sec = model.section_at_measure(self.song, self.measure_idx)
+        sec_txt = f" §{sec.name[:10]}" if sec is not None else ""
         head = (f" TRK {self.track_idx + 1} [{track.memo_text()}] "
                 f"CH:{'OFF' if track.midi_ch < 0 else track.midi_ch + 1} "
                 f"KEY+:{ks}  MEAS {self.measure_idx + 1:>3}/{len(measures):<3}"
-                f"  {sum_txt}{step_txt}{aud_txt}")
+                f"  {sum_txt}{step_txt}{aud_txt}{chord_txt}{sec_txt}")
         _put(self.win, 2, 0, head, curses.A_BOLD, rows, cols)
 
         # Layout: roll gets the upper half, list the lower half.
@@ -2431,18 +3466,17 @@ class App:
     def _program_info(self, ch, prog):
         """INFO text for a program change: number plus the instrument
         name that applies (override > GM translation > native map)."""
-        if ch == mt32gm.DRUM_CHANNEL:
-            return f"PRG {prog}"
+        prog = int(prog) & 0x7F
         ovr = self.player.program_overrides.get(ch)
         if ovr is not None:
-            return f"PRG {prog} -> OVR {ovr} {GM_NAMES[ovr]}"
-        if self.song_is_mt32:
-            if self.player.gm_translate:
-                mapped = mt32gm.map_program(ch, prog)
-                return (f"PRG {prog} {MT32_NAMES[prog]}"
-                        f" -> {mapped} {GM_NAMES[mapped]}")
-            return f"PRG {prog} {MT32_NAMES[prog]}"
-        return f"PRG {prog} {GM_NAMES[prog]}"
+            ovr_lbl = self._format_program_label(
+                ch, ovr, is_override=True, compact=False
+            )
+            return f"PRG {prog} -> OVR {ovr} {ovr_lbl}"
+        lbl = self._format_program_label(
+            ch, prog, is_override=False, compact=False
+        )
+        return f"PRG {prog} {lbl}"
 
     # ------------------------------------------------------------------
     def _play_from_measure(self, measure_idx):
@@ -2457,6 +3491,7 @@ class App:
     # -- Phase 5: undo/redo & song reload ---------------------------------
     def _push_undo(self, label=""):
         self.undo_stack.push(self.song, label)
+        self._invalidate_chords()
 
     def _clamp_cursors(self):
         if not self.song.tracks:
@@ -2489,10 +3524,14 @@ class App:
             return
         self.edit_buf = ""
         self.sel_anchor = None
-        self.player.refresh()
+        if not (self.player.state == "playing" and str(label).startswith("mixer")):
+            self.player.refresh()
+        elif self.player.state == "playing":
+            self.player.sync_mute_solo()
         self.dirty = True
         self._clamp_cursors()
         self.status = f"UNDO: {label}" if label else "UNDO"
+        self._mixer_status_until = time.monotonic() + 2.0
 
     def _do_redo(self):
         label = self.undo_stack.redo(self.song)
@@ -2501,15 +3540,31 @@ class App:
             return
         self.edit_buf = ""
         self.sel_anchor = None
-        self.player.refresh()
+        if not (self.player.state == "playing" and str(label).startswith("mixer")):
+            self.player.refresh()
+        elif self.player.state == "playing":
+            self.player.sync_mute_solo()
         self.dirty = True
         self._clamp_cursors()
         self.status = f"REDO: {label}" if label else "REDO"
+        self._mixer_status_until = time.monotonic() + 2.0
 
     def _load_new_song(self, song, status_msg):
         self.song = song
+        self.ab_preview.reset()
+        self.chord_view_meas = 0
+        self._invalidate_chords()
         self.song_is_mt32 = bool(song.ctrl_sysex.get("CM6"))
         self.player.load_song(song)
+        saved_synth = synth_plugin_mod.get_song_synth(song)
+        if saved_synth:
+            try:
+                plug, preset, cfg, _caps = self.player.synth_manager.resolve_selection(song)
+                self.player.switch_synth(
+                    plug.id, preset.id if preset else None, cfg, save_to_song=False
+                )
+            except synth_plugin_mod.SynthPluginError:
+                pass
         self.screen = "track"
         self.track_idx = 0
         self.measure_idx = 0
@@ -2536,19 +3591,22 @@ class App:
         for i, name in enumerate(self._port_choices[:9], 1):
             short = name[:14]
             parts.append(f"{i}:{short}")
+        parts.append("s:SYNTH")
         return "PORT: " + " ".join(parts) + " (Esc)"
 
     def _open_menu(self, kind):
         self._menu = kind
         prompts = {
-            "conf": "CONF: 1:TITLE 2:TEMPO 3:BEAT 4:KEY 5:TB 6:BIAS 7:AUTO-KEY (Esc)",
-            "meas_op": "MEAS OP: i:INS I:BEF d:DEL c:CLR y:CPY p:PST s:SAME x:EXP (Esc)",
+            "conf": "CONF: 1:TITLE 2:TEMPO 3:BEAT 4:KEY 5:TB480 6:BIAS 7:AUTO-KEY 8:SEC (Esc)",
+            "sec_menu": "SEC: 1:SET 2:DEL 3:IMP-SUNO 4:CLR (Esc)",
+            "meas_op": "MEAS OP: i:INS I:BEF d:DEL c:CLR y:CPY p:PST s:SAME x:EXP k:MARK (Esc)",
             "ins_evt": "INS: p:PRG c:CC b:PIT t:TMP k:BNK m:CH a:AFT [:LPS ]:LPE /:CMT",
             "step_preset": "STEP: 1:1/1 2:1/2 4:1/4 8:1/8 6:1/16 3:1/32 d:1/4. e:1/8. t:8T s:16T 0:INH",
-            "transform": "XFORM: t:TRANSPOSE v:VEL+/- r:VEL-RAMP g:GATE% q:QUANTIZE (Esc)",
-            "trk_op": "TRK OP: y:COPY p:PASTE c:CLEAR s:SWAP-DN S:SWAP-UP m:MERGE-CLIP (Esc)",
-            "aud_add": "AUDIO: 1:ADD-FILE 2:IMPORT-DIR 3:GLOBAL-OFF 4:LATENCY (Esc)",
-            "aud_op": "AUD OP: d:DEL c:ADD-CLIP m:TO-MIDI o:GLOBAL-OFF l:LATENCY (Esc)",
+            "transform": "XFORM: t:TRN v:VEL r:RMP g:GT% q:QNT s:SCL-RM a:SCL-SN m:MRG l:MIN (Esc)",
+            "trk_op": "TRK OP: y:CPY p:PST c:CLR s/S:SWP m:MRG k:CLEAN q:QUAL x:COMP (Esc)",
+            "aud_add": "AUDIO: 1:ADD-FILE 2:IMPORT-DIR 3:GLOBAL-OFF 4:LATENCY 5:FIT-BPM (Esc)",
+            "aud_op": "AUD OP: d:DEL c:CLIP m:MIDI f:FIT g:AUTO x:COMP o:OFF l:LAT (Esc)",
+            "aud_auto": "GAIN AUTO: 1:ADD-REG 2:SUNO-BOOST 3:SUNO-DUCK 4:CLR (Esc)",
             "aud_to_midi": "AUDIO->MIDI: 1:AUTO 2:BASIC-PITCH 3:MONO(YIN) 4:DRUMS 5:IMP-MID (Esc)",
             "tables": "RCM TABLES: 1:RHYTHM-ASSIGN(1-32) 2:USER-SYSEX(0-7) (Esc)",
             "ai_menu": (f"AI[{ai_assist.active_backend_label()}]: "
@@ -2558,8 +3616,20 @@ class App:
             "confirm_quit": "Unsaved changes! Quit anyway? (y/N)",
             "confirm_load": "Unsaved changes! Load another file? (y/N)",
             "confirm_new": "Unsaved changes! Create new blank song? (y/N)",
+            "confirm_fit_tempo": self._fit_confirm_prompt(),
         }
         self.status = prompts.get(kind, "")
+
+    def _fit_confirm_prompt(self):
+        p = self._fit_pending
+        if not p:
+            return "Apply fitted tempo/offset? (y/N)"
+        return (
+            f"FIT [{p.get('source_name', '')[:12]}]: "
+            f"{model.format_tempo(p['estimated_bpm'])} BPM "
+            f"OFF:{p['recommended_offset_ms']:+.1f}ms "
+            f"(c={p['confidence']:.2f} e={p['mean_onset_err_ms']:.1f}ms) Apply? (y/N)"
+        )
 
     def _handle_menu_key(self, key):
         menu = self._menu
@@ -2585,6 +3655,23 @@ class App:
             else:
                 self.status = "New song cancelled"
             return
+        if menu == "confirm_fit_tempo":
+            pend = self._fit_pending
+            self._fit_pending = None
+            if pend and key in (ord("y"), ord("Y")):
+                self._push_undo("fit tempo/offset")
+                model.set_song_tempo(self.song, pend["estimated_bpm"])
+                self.song.audio_offset_ms = float(pend["recommended_offset_ms"])
+                self.player.audio_engine.mark_dirty()
+                self.player.refresh()
+                self.dirty = True
+                self.status = (
+                    f"APPLIED FIT: {model.format_tempo(self.song.tempo)} BPM "
+                    f"OFF:{self.song.audio_offset_ms:+.1f}ms"
+                )
+            else:
+                self.status = "FIT TEMPO cancelled"
+            return
         if menu == "aud_add":
             c = chr(key) if 32 <= key < 127 else ""
             if c == "1":
@@ -2595,6 +3682,8 @@ class App:
                 self._start_input("aud_global_off", buf=f"{self.song.audio_offset_ms:.1f}")
             elif c == "4":
                 self._start_input("aud_latency", buf=f"{self.song.audio_latency_ms:.1f}")
+            elif c == "5":
+                self._start_fit_tempo_job(audio_idx=None)
             else:
                 self.status = "AUDIO menu cancelled"
             return
@@ -2613,12 +3702,76 @@ class App:
                 self._open_file_browser("audio_clip")
             elif c == "m" and pair is not None:
                 self._open_menu("aud_to_midi")
+            elif c == "f" and pair is not None:
+                ai, _at = pair
+                ci = self.audio_clip_idx if self.screen == "audio_edit" else 0
+                self._start_fit_tempo_job(audio_idx=ai, clip_idx=ci)
+            elif c == "g" and pair is not None:
+                self._open_menu("aud_auto")
+            elif c == "x" and pair is not None:
+                ai, _at = pair
+                self._start_input("aud_comp", buf="", audio_idx=ai)
             elif c == "o":
                 self._start_input("aud_global_off", buf=f"{self.song.audio_offset_ms:.1f}")
             elif c == "l":
                 self._start_input("aud_latency", buf=f"{self.song.audio_latency_ms:.1f}")
             else:
                 self.status = "AUD OP cancelled"
+            return
+        if menu == "aud_auto":
+            c = chr(key) if 32 <= key < 127 else ""
+            pair = self._cur_audio_track()
+            if pair is None:
+                self.status = "No audio track selected"
+                return
+            ai, at = pair
+            if c == "1":
+                self._start_input("aud_auto_reg", buf="", audio_idx=ai)
+            elif c in ("2", "3"):
+                mode = "auto_boost" if c == "2" else "duck"
+                try:
+                    res = audio_analysis.analyze_suno_rhythm_patch(
+                        self.song, ai, mode=mode, cache=self.player.audio_engine.cache
+                    )
+                except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+                    self.status = f"SUNO PATCH FAILED: {exc}"
+                    return
+                regs = res.get("region_objects") or []
+                self._push_undo(f"suno {mode} A{ai + 1}")
+                at.gain_automation = list(regs)
+                self.player.audio_engine.mark_dirty()
+                self.dirty = True
+                if mode == "duck":
+                    self.status = f"A{ai + 1} SUNO-DUCK from M{res['start_meas']} (AUTO:{len(regs)})"
+                else:
+                    msg = res.get("note") or f"{len(regs)} reg, drop={res['drop_db']:+.1f}dB"
+                    self.status = f"A{ai + 1} SUNO-BOOST ({msg})"
+            elif c == "4":
+                cnt = len(at.gain_automation)
+                self._push_undo(f"clear gain auto A{ai + 1}")
+                at.gain_automation.clear()
+                self.player.audio_engine.mark_dirty()
+                self.dirty = True
+                self.status = f"A{ai + 1} GAIN AUTO cleared ({cnt})"
+            else:
+                self.status = "GAIN AUTO cancelled"
+            return
+        if menu == "sec_menu":
+            c = chr(key) if 32 <= key < 127 else ""
+            if c == "1":
+                self._start_input("sec_set", buf="")
+            elif c == "2":
+                self._start_input("sec_del", buf="")
+            elif c == "3":
+                self._start_input("sec_suno", buf="")
+            elif c == "4":
+                cnt = len(self.song.sections)
+                self._push_undo("clear sections")
+                self.song.sections.clear()
+                self.dirty = True
+                self.status = f"Cleared {cnt} section markers"
+            else:
+                self.status = "SEC menu cancelled"
             return
         if menu == "aud_to_midi":
             c = chr(key) if 32 <= key < 127 else ""
@@ -2639,13 +3792,13 @@ class App:
             if c == "1":
                 self._start_input("title", buf=self.song.title_text())
             elif c == "2":
-                self._start_input("tempo", buf=str(self.song.tempo))
+                self._start_input("tempo", buf=model.format_tempo(self.song.tempo))
             elif c == "3":
                 self._start_input("beat", buf=f"{self.song.beat_n}/{self.song.beat_d}")
             elif c == "4":
                 self._start_input("song_key", buf=key_name(self.song.key))
             elif c == "5":
-                self._start_input("time_base", buf=str(self.song.time_base))
+                self.status = f"TIME BASE is fixed to {model.INTERNAL_TIME_BASE} (TB480)"
             elif c == "6":
                 self._start_input("play_bias", buf=str(self.song.play_bias))
             elif c == "7":
@@ -2658,6 +3811,8 @@ class App:
                     self.song.key = model.parse_key_name(detected)
                     self.dirty = True
                     self.status = f"AUTO-KEY -> {detected} (r={score:.2f})"
+            elif c == "8":
+                self._open_menu("sec_menu")
             else:
                 self.status = "CONF cancelled"
             return
@@ -2725,6 +3880,9 @@ class App:
                 else:
                     self.undo_stack.undo(self.song)
                     self.status = "Current measure is not a SameMeas"
+            elif c == "k":
+                cur_sec = next((s for s in self.song.sections if s.meas == self.measure_idx), None)
+                self._start_input("sec_mark", buf=(cur_sec.name if cur_sec else ""))
             else:
                 self.status = "MEAS OP cancelled"
             return
@@ -2774,6 +3932,28 @@ class App:
             elif c == "q":
                 grid = max(1, self.song.time_base // 4)
                 self._start_input("x_quant", buf=str(grid))
+            elif c in ("s", "a"):
+                measure = track.measures[self.measure_idx] if track.measures else []
+                if not measure:
+                    self.status = "Empty measure: nothing to filter"
+                    return
+                lo, hi = (sorted((self.sel_anchor, self.event_idx))
+                          if self.sel_anchor is not None else (0, len(measure) - 1))
+                mode = "remove" if c == "s" else "snap"
+                self._push_undo(f"scale {mode}")
+                res = model.transform_scale_filter(
+                    self.song, track, self.measure_idx, lo, hi,
+                    key_name(self.song.key), mode=mode,
+                )
+                self._after_edit(track)
+                if res["skipped_drums"]:
+                    self.status = "SCALE FILTER skipped (drum channel)"
+                else:
+                    self.status = f"SCALE {mode.upper()} ({res['changed']} changed, key={key_name(self.song.key)})"
+            elif c == "m":
+                self._start_input("x_merge", buf=str(max(1, self.song.time_base // 8)))
+            elif c == "l":
+                self._start_input("x_minlen", buf=str(max(1, self.song.time_base // 8)))
             else:
                 self.status = "XFORM cancelled"
             return
@@ -2823,6 +4003,27 @@ class App:
                 self.player.refresh()
                 self.dirty = True
                 self.status = f"Merged clipboard into TRK{ti + 1}"
+            elif c == "k":
+                self._push_undo(f"cleanup TRK{ti + 1}")
+                stats = model.cleanup_track(self.song, track, key_sig=key_name(self.song.key))
+                self.player.refresh()
+                self.dirty = True
+                if stats["skipped_drums"]:
+                    self.status = (
+                        f"CLEANUP TRK{ti + 1} (drums kept): "
+                        f"merged={stats['merged_splits']} ({stats['notes_before']}->{stats['notes_after']}n)"
+                    )
+                else:
+                    self.status = (
+                        f"CLEANUP TRK{ti + 1} [{stats['key']}]: "
+                        f"{stats['notes_before']}->{stats['notes_after']}n "
+                        f"(rm={stats['removed_out_of_scale']}, mrg={stats['merged_splits']})"
+                    )
+            elif c == "q":
+                rep = theory.analyze_track_quality(self.song, ti)
+                self.status = f"TRK{ti + 1} QUAL: {self._format_quality_short(rep)}"
+            elif c == "x":
+                self._start_input("trk_comp", buf="", track_idx=ti)
             else:
                 self.status = "TRK OP cancelled"
             return
@@ -2830,6 +4031,8 @@ class App:
             c = chr(key) if 32 <= key < 127 else ""
             if c == "0":
                 self.status = self.player.switch_output("null")
+            elif c in ("s", "S"):
+                self._open_synth_picker()
             elif c.isdigit():
                 idx = int(c) - 1
                 if 0 <= idx < len(self._port_choices):
@@ -2911,21 +4114,35 @@ class App:
         if kind == "title":
             return f"TITLE: {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "tempo":
-            return f"TEMPO (20-300): {buf}_ (Enter=OK, Esc=cancel)"
+            return f"TEMPO (20-300, e.g. 117.5): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "beat":
             return f"TIME SIG (e.g. 4/4, 3/4, 6/8): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "song_key":
             return f"SONG KEY (e.g. C, F#m, Bb): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "time_base":
-            return f"TIME BASE (24-960, std 48/480): {buf}_ (Enter=OK, Esc=cancel)"
+            return f"TIME BASE is fixed to {model.INTERNAL_TIME_BASE} (TB480)"
         if kind == "play_bias":
             return f"PLAY BIAS (-63..63): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "load":
             return f"LOAD FILE: {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "save_as":
-            return f"SAVE AS (.mid/.rcp/.g36): {buf}_ (Enter=OK, Esc=cancel)"
+            return f"SAVE AS (.g36/.mid/.rcp): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "jump":
-            return f"JUMP TO MEAS (1-{inp['max_m']}): {buf}_ (Enter=OK, Esc=cancel)"
+            return f"JUMP MEAS or SECTION (1-{inp['max_m']} / name): {buf}_ (Enter/Esc)"
+        if kind == "sec_mark":
+            return f"SECTION M{self.measure_idx + 1} (empty=DEL): {buf}_ (Enter/Esc)"
+        if kind == "sec_set":
+            return f"SEC SET meas,name (e.g. 17,Chorus): {buf}_ (Enter/Esc)"
+        if kind == "sec_del":
+            return f"SEC DEL meas (1-based): {buf}_ (Enter/Esc)"
+        if kind == "sec_suno":
+            return f"SUNO LYRICS file or [Intro] text: {buf}_ (Enter/Esc)"
+        if kind == "aud_auto_reg":
+            return f"GAIN AUTO start[-end],dB[,ramp]: {buf}_ (Enter/Esc)"
+        if kind == "aud_comp":
+            return f"AUDIO COMP A{inp['audio_idx'] + 1} vs B [auto|1-4:A,5-8:B]: {buf}_ (Enter/Esc)"
+        if kind == "trk_comp":
+            return f"MIDI COMP T{inp['track_idx'] + 1} vs B [auto|1-4:A,5-8:B]: {buf}_ (Enter/Esc)"
         if kind == "same_meas":
             return f"SAME MEAS TARGET (1-{inp['max_m']}): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "rhythm_tbl":
@@ -2947,6 +4164,10 @@ class App:
             return f"GATE RATIO % (1-400): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "x_quant":
             return f"QUANTIZE grid ticks (e.g. {max(1, self.song.time_base // 4)}): {buf}_ (Enter=OK, Esc=cancel)"
+        if kind == "x_merge":
+            return f"MERGE SPLIT max gap ticks (e.g. {max(1, self.song.time_base // 8)}): {buf}_ (Enter=OK, Esc)"
+        if kind == "x_minlen":
+            return f"MIN NOTE GT ticks (e.g. {max(1, self.song.time_base // 8)}): {buf}_ (Enter=OK, Esc)"
         if kind == "loop_range":
             return f"LOOP MEAS (e.g. 1-4, empty=OFF): {buf}_ (Enter=OK, Esc=cancel)"
         if kind == "add_drum":
@@ -2967,6 +4188,13 @@ class App:
             lbl = inp["field"].upper()
             hint = " (empty=EOF)" if inp["field"] == "trim_out_sec" else ""
             return f"A{inp['audio_idx'] + 1} C{inp['clip_idx'] + 1} {lbl}{hint}: {buf}_ (Enter/Esc)"
+        if kind == "mix_val":
+            mk = inp["mix_kind"]
+            mi = inp["mix_idx"]
+            mf = inp["mix_field"].upper()
+            who = "MASTER" if mk == "master" else (f"A{mi + 1}" if mk == "audio" else f"TRK{mi + 1}")
+            hint = " (L/R/C/-1..1)" if mf == "PAN" else (" (0-127,empty=song)" if mf in ("REV", "CHO") else "")
+            return f"MIX {who} {mf}{hint}: {buf}_ (Enter/Esc)"
         return buf
 
     def _handle_input_key(self, key):
@@ -2996,7 +4224,9 @@ class App:
                     if len(inp["buf"]) < 48:
                         inp["buf"] += c
                 elif kind in ("load", "save_as", "rhythm_tbl", "sysex_tbl",
-                              "ai_prompt", "ai_import"):
+                              "ai_prompt", "ai_import", "sec_suno",
+                              "sec_mark", "sec_set", "aud_auto_reg",
+                              "aud_comp", "trk_comp", "jump"):
                     if len(inp["buf"]) < 240:
                         inp["buf"] += c
                 elif is_ascii:
@@ -3010,8 +4240,11 @@ class App:
                     elif kind in ("beat", "song_key", "x_ramp", "loop_range"):
                         if len(inp["buf"]) < 12:
                             inp["buf"] += c
-                    elif kind in ("ch", "tempo", "time_base", "jump", "same_meas",
-                                  "x_gate", "x_quant", "add_drum"):
+                    elif kind == "tempo":
+                        if (c.isdigit() or (c == "." and "." not in inp["buf"])) and len(inp["buf"]) < 7:
+                            inp["buf"] += c
+                    elif kind in ("ch", "time_base", "same_meas", "sec_del",
+                                  "x_gate", "x_quant", "x_merge", "x_minlen", "add_drum"):
                         if c.isdigit() and len(inp["buf"]) < 4:
                             inp["buf"] += c
                     else:  # key / st / play_bias / x_trans / x_vel: digits + leading minus
@@ -3034,8 +4267,10 @@ class App:
             elif b.isdigit() and 0 <= int(b) <= 127:
                 prog = int(b)
                 self.player.set_override(ch, prog)
-                self.status = (f"PRG OVERRIDE CH{ch + 1} -> {prog} "
-                               f"{GM_NAMES[prog]}")
+                lbl = self._format_program_label(
+                    ch, prog, is_override=True, compact=False
+                )
+                self.status = f"PRG OVERRIDE CH{ch + 1} -> {prog} {lbl}"
             else:
                 self.status = "PRG OVERRIDE: enter a number 0-127"
             return
@@ -3074,10 +4309,28 @@ class App:
             self._export_smf(dest_path=path)
             return
         if kind == "jump":
+            s = buf.strip()
             try:
-                m = int(buf)
+                m = int(s)
             except ValueError:
-                self.status = f"JUMP: invalid measure {buf!r}"
+                q = s.lower()
+                if not q:
+                    self.status = "JUMP cancelled"
+                    return
+                secs = getattr(self.song, "sections", None) or []
+                hit = next((sec for sec in secs if sec.name.lower().startswith(q)), None)
+                if hit is None:
+                    hit = next((sec for sec in secs if q in sec.name.lower()), None)
+                if hit is None:
+                    self.status = f"JUMP: no measure or section {buf!r}"
+                    return
+                m = max(1, min(inp["max_m"], hit.meas + 1))
+                self.measure_idx = m - 1
+                self.event_idx = 0
+                self.sel_anchor = None
+                self.edit_buf = ""
+                self._fix_field()
+                self.status = f"JUMP §{hit.name} -> M{m}/{inp['max_m']}"
                 return
             if not 1 <= m <= inp["max_m"]:
                 self.status = f"JUMP: enter 1-{inp['max_m']}"
@@ -3088,6 +4341,161 @@ class App:
             self.edit_buf = ""
             self._fix_field()
             self.status = f"MEAS {m}/{inp['max_m']}"
+            return
+        if kind == "sec_mark":
+            nm = buf.strip()
+            self._push_undo(f"section M{self.measure_idx + 1}")
+            if not nm:
+                model.remove_section_marker(self.song, self.measure_idx)
+                self.dirty = True
+                self.status = f"Removed section marker at M{self.measure_idx + 1}"
+            else:
+                model.set_section_marker(self.song, self.measure_idx, nm)
+                self.dirty = True
+                self.status = f"SEC M{self.measure_idx + 1} -> §{nm}"
+            return
+        if kind == "sec_set":
+            parts = [p.strip() for p in buf.split(",", 1)]
+            if len(parts) != 2 or not parts[1]:
+                self.status = "SEC SET: use meas,name (e.g. 17,Chorus)"
+                return
+            try:
+                m1 = int(parts[0])
+            except ValueError:
+                self.status = f"SEC SET: invalid meas {parts[0]!r}"
+                return
+            if m1 < 1:
+                self.status = "SEC SET: meas must be >= 1"
+                return
+            self._push_undo(f"section M{m1}")
+            model.set_section_marker(self.song, m1 - 1, parts[1])
+            self.dirty = True
+            self.status = f"SEC M{m1} -> §{parts[1]}"
+            return
+        if kind == "sec_del":
+            try:
+                m1 = int(buf.strip())
+            except ValueError:
+                self.status = f"SEC DEL: invalid meas {buf!r}"
+                return
+            self._push_undo(f"del section M{m1}")
+            ok = model.remove_section_marker(self.song, m1 - 1)
+            self.dirty = True
+            self.status = f"SEC M{m1} removed" if ok else f"No section at M{m1}"
+            return
+        if kind == "sec_suno":
+            raw = buf.strip()
+            if not raw:
+                self.status = "SUNO LYRICS cancelled"
+                return
+            cand = os.path.expanduser(raw)
+            if os.path.isfile(cand):
+                try:
+                    with open(cand, "r", encoding="utf-8") as fh:
+                        text = fh.read()
+                except OSError as exc:
+                    self.status = f"SUNO LYRICS read failed: {exc}"
+                    return
+            else:
+                text = raw.replace("\\n", "\n")
+            self._push_undo("import suno sections")
+            imported = model.import_suno_sections(self.song, text, replace=True)
+            if not imported:
+                self.undo_stack.undo(self.song)
+                self.status = "SUNO LYRICS: no [Section] tags found"
+                return
+            self.dirty = True
+            self.status = f"Imported {len(imported)} section markers"
+            return
+        if kind == "aud_auto_reg":
+            ai = inp["audio_idx"]
+            if not (0 <= ai < len(self.song.audio_tracks)):
+                return
+            parts = [p.strip() for p in buf.split(",")]
+            if len(parts) < 2:
+                self.status = "GAIN AUTO: use start[-end],dB[,ramp]"
+                return
+            try:
+                rng = parts[0]
+                if "-" in rng:
+                    a_s, b_s = rng.split("-", 1)
+                    sm1, em1 = int(a_s.strip()), int(b_s.strip())
+                else:
+                    sm1, em1 = int(rng), None
+                gdb = max(-60.0, min(12.0, float(parts[1])))
+                rsec = float(parts[2]) if len(parts) >= 3 and parts[2] else 0.15
+            except ValueError:
+                self.status = f"GAIN AUTO: invalid {buf!r}"
+                return
+            if sm1 < 1 or (em1 is not None and em1 < sm1):
+                self.status = "GAIN AUTO: invalid measure range"
+                return
+            at = self.song.audio_tracks[ai]
+            self._push_undo(f"gain auto A{ai + 1}")
+            at.gain_automation.append(
+                model.AudioGainRegion(
+                    start_meas=sm1 - 1, end_meas=em1, gain_db=gdb, ramp_sec=max(0.0, rsec),
+                )
+            )
+            self.player.audio_engine.mark_dirty()
+            self.dirty = True
+            span = f"M{sm1}-M{em1}" if em1 is not None else f"M{sm1}+"
+            self.status = f"A{ai + 1} AUTO {span} {gdb:+.1f}dB"
+            return
+        if kind == "aud_comp":
+            ai = inp["audio_idx"]
+            parts = buf.strip().split(None, 1)
+            if not parts:
+                self.status = "AUDIO COMP cancelled"
+                return
+            try:
+                bi = int(parts[0]) - 1
+            except ValueError:
+                self.status = f"AUDIO COMP: invalid take B {parts[0]!r}"
+                return
+            ch = parts[1].strip() if len(parts) > 1 else "auto"
+            try:
+                self._push_undo(f"comp A{ai + 1}+A{bi + 1}")
+                res = audio_analysis.comp_audio_takes(
+                    self.song, ai, bi, choices=ch, cache=self.player.audio_engine.cache
+                )
+            except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
+                self.undo_stack.undo(self.song)
+                self.status = f"AUDIO COMP failed: {exc}"
+                return
+            self.player.audio_engine.mark_dirty()
+            self.dirty = True
+            self.status = f"COMP A{ai + 1}+A{bi + 1} -> A{res['target_audio_track']} ({res['clips_created']}c)"
+            return
+        if kind == "trk_comp":
+            ti = inp["track_idx"]
+            parts = buf.strip().split(None, 1)
+            if not parts:
+                self.status = "MIDI COMP cancelled"
+                return
+            try:
+                bi = int(parts[0]) - 1
+            except ValueError:
+                self.status = f"MIDI COMP: invalid take B {parts[0]!r}"
+                return
+            ch = parts[1].strip() if len(parts) > 1 else "auto"
+            try:
+                if ch.lower() == "auto":
+                    cmp = theory.compare_midi_takes(self.song, ti, bi)
+                    cmap = {
+                        m["meas"] - 1: ("A" if m["recommended"] in ("A", "tie") else "B")
+                        for m in cmp["measures"]
+                    }
+                else:
+                    cmap = model.parse_comp_choices(ch)
+                self._push_undo(f"comp TRK{ti + 1}+TRK{bi + 1}")
+                res = model.comp_midi_takes(self.song, ti, bi, cmap)
+            except ValueError as exc:
+                self.status = f"MIDI COMP failed: {exc}"
+                return
+            self.player.refresh()
+            self.dirty = True
+            self.status = f"COMP T{ti + 1}+T{bi + 1} -> TRK{res['dest_track']} (A:{res['from_a']} B:{res['from_b']})"
             return
         if kind == "same_meas":
             track = self.track
@@ -3332,6 +4740,68 @@ class App:
             self.dirty = True
             self.status = f"AUDIO LATENCY -> {val:+.1f}ms"
             return
+        if kind == "mix_val":
+            mk = inp["mix_kind"]
+            mi = inp["mix_idx"]
+            mf = inp["mix_field"]
+            s = buf.strip()
+            try:
+                self._push_undo(f"mixer {mk} {mi + 1} {mf}")
+                if mf == "vol":
+                    val = max(-60.0, min(12.0, float(s)))
+                    if mk == "midi":
+                        self.song.tracks[mi].mix.gain_db = round(val, 2)
+                        msg = f"TRK{mi + 1} VOL -> {val:+.1f}dB"
+                    elif mk == "audio":
+                        self.song.audio_tracks[mi].gain_db = round(val, 2)
+                        msg = f"A{mi + 1} VOL -> {val:+.1f}dB"
+                    else:
+                        self.song.master_mix.gain_db = round(val, 2)
+                        msg = f"MASTER VOL -> {val:+.1f}dB"
+                elif mf == "pan":
+                    pval = mixer_mod.parse_pan(s)
+                    if mk == "midi":
+                        self.song.tracks[mi].mix.pan = round(pval, 4)
+                        msg = f"TRK{mi + 1} PAN -> {mixer_mod.fmt_pan(pval)}"
+                    elif mk == "audio":
+                        self.song.audio_tracks[mi].pan = round(pval, 4)
+                        msg = f"A{mi + 1} PAN -> {mixer_mod.fmt_pan(pval)}"
+                    else:
+                        self.undo_stack.undo(self.song)
+                        return
+                elif mf in ("low", "mid", "hi"):
+                    attr = {"low": "low_db", "mid": "mid_db", "hi": "high_db"}[mf]
+                    val = round(max(-12.0, min(12.0, float(s))), 2)
+                    if mk == "midi":
+                        setattr(self.song.tracks[mi].mix.eq, attr, val)
+                        msg = f"TRK{mi + 1} {mf.upper()} -> {val:+.1f}dB"
+                    elif mk == "audio":
+                        setattr(self.song.audio_tracks[mi].eq, attr, val)
+                        msg = f"A{mi + 1} {mf.upper()} -> {val:+.1f}dB"
+                    else:
+                        setattr(self.song.master_mix.eq, attr, val)
+                        msg = f"MASTER {mf.upper()} -> {val:+.1f}dB"
+                elif mf in ("rev", "cho") and mk == "midi":
+                    attr = "reverb_send" if mf == "rev" else "chorus_send"
+                    if not s or s == "-":
+                        setattr(self.song.tracks[mi].mix, attr, None)
+                        msg = f"TRK{mi + 1} {mf.upper()} -> song"
+                    else:
+                        val = max(0, min(127, int(s)))
+                        setattr(self.song.tracks[mi].mix, attr, val)
+                        msg = f"TRK{mi + 1} {mf.upper()} -> {val}"
+                else:
+                    self.undo_stack.undo(self.song)
+                    return
+            except ValueError:
+                self.undo_stack.undo(self.song)
+                self.status = f"MIX {mf.upper()}: invalid {buf!r}"
+                self._mixer_status_until = time.monotonic() + 2.0
+                return
+            self.dirty = True
+            self.status = msg
+            self._mixer_status_until = time.monotonic() + 2.0
+            return
         if kind == "aud_clip_field":
             ai, ci, fld = inp["audio_idx"], inp["clip_idx"], inp["field"]
             if not (0 <= ai < len(self.song.audio_tracks)):
@@ -3374,7 +4844,7 @@ class App:
             self.dirty = True
             self.status = f"A{ai + 1} C{ci + 1} {fld.upper()} updated"
             return
-        if kind in ("x_trans", "x_vel", "x_ramp", "x_gate", "x_quant"):
+        if kind in ("x_trans", "x_vel", "x_ramp", "x_gate", "x_quant", "x_merge", "x_minlen"):
             track = self.track
             if track is None or not track.measures:
                 return
@@ -3440,6 +4910,19 @@ class App:
                 n = model.transform_quantize(self.song, track, mi, lo, hi, v)
                 self._after_edit(track)
                 self.status = f"QUANTIZE grid={v} ({n} moved)"
+            elif kind == "x_merge":
+                self._push_undo("merge splits")
+                res = model.transform_merge_splits(self.song, track, mi, lo, hi, max(0, v))
+                self._after_edit(track)
+                self.status = f"MERGE SPLITS gap<={max(0, v)} ({res['merged']} merged)"
+            elif kind == "x_minlen":
+                if v < 2:
+                    self.status = "MIN LEN: enter >= 2 ticks"
+                    return
+                self._push_undo("min duration")
+                res = model.transform_min_duration(self.song, track, mi, lo, hi, v, mode="remove")
+                self._after_edit(track)
+                self.status = f"MIN LEN >={v} ({res['removed']} removed)"
             return
         if kind == "title":
             self._push_undo("set title")
@@ -3449,18 +4932,18 @@ class App:
             return
         if kind == "tempo":
             try:
-                v = int(buf)
+                v = round(float(buf), 3)
             except ValueError:
                 self.status = f"TEMPO: invalid number {buf!r}"
                 return
-            if not 20 <= v <= 300:
+            if not 20.0 <= v <= 300.0:
                 self.status = "TEMPO: enter 20-300"
                 return
             self._push_undo("set tempo")
-            self.song.tempo = v
+            model.set_song_tempo(self.song, v)
             self.player.refresh()
             self.dirty = True
-            self.status = f"TEMPO = {v}"
+            self.status = f"TEMPO = {model.format_tempo(v)}"
             return
         if kind == "beat":
             parts = buf.strip().split("/")
@@ -3561,6 +5044,13 @@ class App:
         self.player.refresh()
         self.dirty = True
 
+    def _default_save_path(self):
+        src = self.song.source_path or ""
+        directory = os.path.dirname(src) or os.getcwd()
+        stem = (os.path.splitext(os.path.basename(src))[0]
+                if src else (self.song.title_text() or "untitled"))
+        return os.path.join(directory, stem + ".g36")
+
     def _default_export_path(self):
         src = self.song.source_path or ""
         directory = os.path.dirname(src) or os.getcwd()
@@ -3605,10 +5095,16 @@ class App:
                 stats = format_rcp_export.export_rcp(self.song, dest)
                 msg = (f"SAVED RCP: {stats['path']} "
                        f"({stats['tracks']} tracks, {stats['events']} events)")
+                warns = stats.get("warnings") or []
+                if warns:
+                    msg = f"SAVED RCP (LEGACY WARN: {warns[0]})"
             elif lower.endswith(".g36"):
                 stats = format_rcp_export.export_g36(self.song, dest)
                 msg = (f"SAVED G36: {stats['path']} "
                        f"({stats['tracks']} tracks, {stats['events']} events)")
+                warns = stats.get("warnings") or []
+                if warns:
+                    msg += f" [WARN: {warns[0]}]"
             else:
                 stats = format_smf_export.export_smf(self.song, dest)
                 msg = (f"EXPORTED: {stats['path']} "
@@ -3653,6 +5149,7 @@ class App:
 
     def _after_edit(self, track):
         model.rebuild_extracted(track)
+        self._invalidate_chords()
         self.player.refresh()
         self.dirty = True
 
@@ -3776,6 +5273,9 @@ class App:
         if key in (ord("c"), ord("C")):
             self._open_menu("aud_to_midi")
             return
+        if key in (ord("g"), ord("G")):
+            self._open_menu("aud_auto")
+            return
         if key == 9:  # Tab -> next audio track
             self.audio_track_idx = (ai + 1) % len(self.song.audio_tracks)
             self.audio_clip_idx = 0
@@ -3881,6 +5381,9 @@ class App:
         if self._inst_picker is not None:
             self._handle_inst_picker_key(key)
             return
+        if self._synth_picker is not None:
+            self._handle_synth_picker_key(key)
+            return
         if self._fb is not None:
             self._handle_fb_key(key)
             return
@@ -3949,7 +5452,7 @@ class App:
             else:
                 self.running = False
             return
-        if key in (ord("g"), ord("G")):
+        if key in (ord("g"), ord("G")) and self.screen != "audio_edit":
             self.player.gm_translate = not self.player.gm_translate
             label = "GS-MAP" if self.player.song_kind == "gs" else "GM-MAP"
             self.status = (f"{label}: ON" if self.player.gm_translate
@@ -3981,8 +5484,15 @@ class App:
             self._handle_audio_edit_key(key)
             return
 
+        if self.screen == "mixer":
+            self._handle_mixer_key(key)
+            return
+
         if self.screen == "track":
             atracks = self.song.audio_tracks
+            if key in (9, ord("f"), ord("F")):
+                self._open_mixer_screen()
+                return
             if key == curses.KEY_DOWN:
                 if not self.on_audio_track:
                     if self.track_idx < len(song.tracks) - 1:
@@ -4003,6 +5513,22 @@ class App:
                     self.track_idx = max(self.track_idx - 1, 0)
             elif key in (ord("a"), ord("A")):
                 self._open_menu("aud_add")
+            elif key in (ord("v"), ord("V")):
+                self.show_chords = not self.show_chords
+                if self.show_chords:
+                    ck, _cl = self._get_chord_labels()
+                    self.status = f"CHORD LANE ON [{ck}] ([:prev ]:next)"
+                else:
+                    self.status = "CHORD LANE OFF"
+            elif self.show_chords and key == ord("["):
+                self.chord_view_meas = max(0, self.chord_view_meas - 4)
+                self.status = f"CHORD BAR -> {self.chord_view_meas + 1}"
+            elif self.show_chords and key == ord("]"):
+                max_m = max(1, self.song.max_measures())
+                self.chord_view_meas = min(max(0, max_m - 1), self.chord_view_meas + 4)
+                self.status = f"CHORD BAR -> {self.chord_view_meas + 1}"
+            elif key in (ord("x"), ord("X")):
+                self._cycle_ab_preview()
             elif key in (curses.KEY_ENTER, 10, 13):
                 if self.on_audio_track and atracks:
                     self.screen = "audio_edit"
@@ -4038,6 +5564,8 @@ class App:
                 self._open_menu("port_sel")
             elif key == curses.KEY_F8:
                 self._open_menu("tables")
+            elif key == curses.KEY_F9:
+                self._open_synth_picker()
             elif key in (ord("m"), ord("M")):
                 self.player.play(0)
                 self.status = "PLAY"
@@ -4084,17 +5612,23 @@ class App:
             elif key in (ord("o"), ord("O")):
                 t = self.track
                 if t is not None and t.ch_no >= 0:
-                    cur = self.player.program_overrides.get(t.ch_no)
-                    if cur is None:
-                        for m in t.measures:
-                            for ev in m:
-                                if ev[0] == model.PROGRAM and len(ev) > 2:
-                                    cur = ev[2] & 0x7F
-                                    break
-                            if cur is not None:
-                                break
+                    ovr = self.player.program_overrides.get(t.ch_no)
+                    init_p = self._track_initial_program(t)
+                    if ovr is not None:
+                        if self.song_is_mt32 and self.player.gm_translate:
+                            cur = (
+                                init_p if init_p is not None
+                                else next(
+                                    (i for i, m in enumerate(mt32gm.MT32_TO_GM) if m == ovr),
+                                    0,
+                                )
+                            )
+                        else:
+                            cur = ovr
+                    else:
+                        cur = init_p or 0
                     self._open_inst_picker(
-                        "track_prg", ch=t.ch_no, initial_prog=cur or 0,
+                        "track_prg", ch=t.ch_no, initial_prog=cur,
                         track_idx=self.track_idx,
                     )
             elif key in (ord("b"), ord("B")):
@@ -4195,11 +5729,14 @@ class App:
                 cur_prog = ev[2] & 0x7F if len(ev) > 2 else 0
                 mode = "event_edit"
             else:
-                cur_prog = 0
+                cur_prog = None
                 for m in track.measures[:self.measure_idx + 1]:
                     for e in m:
-                        if e[0] == model.PROGRAM and len(e) > 2:
+                        if e[0] in (model.PROGRAM, model.BANK_PRG, model.BANK_PRG_L) and len(e) > 2:
                             cur_prog = e[2] & 0x7F
+                if cur_prog is None:
+                    cur_prog = self._track_initial_program(track)
+                cur_prog = cur_prog or 0
                 mode = "event_insert"
             self._open_inst_picker(
                 mode, ch=ch, initial_prog=cur_prog,
@@ -4453,6 +5990,6 @@ class App:
 
 
 def run_app(stdscr, song, backend, backend_info, gm_translate=False,
-            ipc_socket=None):
+            ipc_socket=None, synth_manager=None):
     App(stdscr, song, backend, backend_info, gm_translate,
-        ipc_socket=ipc_socket).run()
+        ipc_socket=ipc_socket, synth_manager=synth_manager).run()
