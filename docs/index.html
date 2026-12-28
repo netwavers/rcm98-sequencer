@@ -65,6 +65,7 @@
             <li>TB480 内部解像度</li>
             <li>RT == Offline 3-Band EQ</li>
             <li>23 MCP Tools + IPC</li>
+            <li>GPL-3.0</li>
           </ul>
           <div class="cta-row">
             <a class="btn btn-primary" href="#quickstart">クイックスタート</a>
@@ -486,14 +487,44 @@ python3 -m venv .venv
         </div>
       </div>
     </section>
+    <!-- License -->
+    <section id="license" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>ライセンス &amp; クレジット</h2>
+          <p><code>Copyright © 2026 netwavers</code> — <strong>GNU General Public License v3.0 (GPL-3.0)</strong> のもとで公開しています。</p>
+        </div>
+
+        <div class="feature-grid">
+          <article class="card">
+            <h3>GNU GPL v3.0</h3>
+            <p>
+              本プロジェクトのソースコードは GPL-3.0 ライセンスの下で自由に利用・改変・再配布できます。全文は
+              <a href="https://github.com/netwavers/rcm98-sequencer/blob/main/LICENSE">LICENSE</a>
+              を参照してください。
+            </p>
+          </article>
+
+          <article class="card">
+            <h3>サードパーティ謝辞・参照元</h3>
+            <ul class="layer-list" style="grid-template-columns: 1fr; gap: 0.4rem;">
+              <li><strong>shingo45endo/rcm2smf</strong>（MIT）— RCP / R36 / G36 展開・<code>.cm6</code> / <code>.gsd</code> 変換ロジックの移植元</li>
+              <li><strong>ScummVM</strong>（GPL）— MT-32 → GM 変換テーブル（<code>rcm98/mt32gm.py</code>）・音色名（<code>rcm98/instnames.py</code>）</li>
+              <li><strong>外部／任意ランタイム</strong> — FluidSynth（LGPL-2.1）、FFmpeg、Spotify <code>basic-pitch</code>（Apache 2.0）</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p><strong>rcm98-sequencer</strong> — TUI MIDI &amp; Audio Track Sequencer for Linux</p>
+      <p><strong>rcm98-sequencer</strong> — Copyright © 2026 netwavers · Licensed under <a href="https://github.com/netwavers/rcm98-sequencer/blob/main/LICENSE">GNU GPL v3.0</a></p>
       <nav aria-label="ドキュメントリンク">
         <ul>
           <li><a href="https://github.com/netwavers/rcm98-sequencer">GitHub</a></li>
+          <li><a href="https://github.com/netwavers/rcm98-sequencer/blob/main/LICENSE">LICENSE (GPL-3.0)</a></li>
           <li><a href="https://github.com/netwavers/rcm98-sequencer/blob/main/MANUAL.md">MANUAL.md</a></li>
           <li><a href="https://github.com/netwavers/rcm98-sequencer/blob/main/DESIGN.md">DESIGN.md</a></li>
           <li><a href="https://github.com/netwavers/rcm98-sequencer/blob/main/PROJECT.md">PROJECT.md</a></li>

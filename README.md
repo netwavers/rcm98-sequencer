@@ -71,3 +71,15 @@ python3.11 -m venv .venv-a2m
 - [DESIGN.md](DESIGN.md) — 設計書（Phase 1〜8、MCP/IPC、オフラインレンダリング、Audio Track Phase A1〜A4）
 - [PROJECT.md](PROJECT.md) — 計画メモ・進捗履歴
 - [docs/note_article.md](docs/note_article.md) — 実装技術記事ドラフト
+
+## ライセンス
+
+`rcm98-sequencer` は **GNU General Public License v3.0 (GPL-3.0)** のもとで公開されています。詳細は [LICENSE](LICENSE) を参照してください。
+
+`Copyright (c) 2026 netwavers`
+
+### サードパーティ謝辞・参照元
+
+- **shingo45endo/rcm2smf**（MIT License）— RCP / R36 / G36 展開および `.cm6` / `.gsd` 変換ロジックの移植元
+- **ScummVM**（GPL）— MT-32 → GM プログラム変換テーブル（`rcm98/mt32gm.py`）および MT-32 プリセット音色名（`rcm98/instnames.py`）の出典
+- **外部／任意ランタイム** — FluidSynth（LGPL-2.1）、FFmpeg、Spotify `basic-pitch`（Apache 2.0）
