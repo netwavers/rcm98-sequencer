@@ -155,9 +155,27 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `F8` | RCM 固有テーブル編集 |
 | `F9` | シンセプラグイン／プリセット選択（`FluidR3 GM`, `GeneralUser GS`, `TimGM6mb`, 外部プラグイン） |
 
-`F8`（RCM TABLES）の書式:
+`F8`（RCM TABLES）のメニュー:
 - `1`: リズムアサイン（`1`–`32`）— `idx,name,note,gate`（例: `1,Kick,36,1`）
 - `2`: ユーザー SysEx（`0`–`7`）— `idx,memo|hex`（例: `0,Rst|7E 7F 09 01 F7`）
+- `3`: **GSD エディタ**（`.GSD` 未ロード時は SC-55 Init テンプレートを新規作成）
+- `4`: **CM6 エディタ**（`.CM6` 未ロード時は CM-64 Init テンプレートを新規作成）
+
+### GSD / CM6 コントロールファイルエディタ（`F8` → `3` / `4`）
+非破壊バイトオーバーレイ方式のため、未編集の予約領域や CM6 の 4 パーシャルユーザー音色データを 1 バイトも壊さず保存できます。編集結果は再生・オフラインレンダー・トラック画面の `PRG` / `BEND±` 表示へ即時反映されます。
+
+| キー | 機能 |
+| --- | --- |
+| `1`–`5` / `Tab` | タブ切替（GSD: `PARTS`/`DETAIL`/`SYS/FX`/`DRUM`、CM6: `PARTS`/`SYS`/`RHY`/`MEM`/`PCM`） |
+| `↑` / `↓` / `←` / `→` | セル移動 |
+| `[` / `]` | GSD `DETAIL` のパート切替 / `DRUM` の `MAP1`⇄`MAP2` 切替 |
+| `+` / `-` / `<` / `>` | 値を `±1` / `±10`（外部 MIDI ポート接続時は該当パラメータの DT1 SysEx を即時送信） |
+| `Enter` | `PRG`/`TIMBRE` 欄では Instrument Picker、数値欄・テキスト欄では直接入力 |
+| `N` / `Space` | 選択パートを現在設定で試聴 |
+| `W` / `F6` | 上書き保存 / 名前を付けて保存（`.gsd`/`.cm6`、RCP/G36 ヘッダに自動紐付け） |
+| `L` / `I` | 別 `.gsd`/`.cm6`/`.mtd` を読込 / ファクトリ Init テンプレートへ初期化 |
+| `B` | **Bake to Track（SysEx 展開）**: 差分のみの個別 Roland DT1 SysEx（`TR_EXCL`, `st=0`）＋初期 PC/CC/RPN をトラック先頭へ埋め込み、制御ファイル参照を解除して 1 ファイル完結化（`y/N` 確認、Undo 対応） |
+| `U` / `Ctrl+R` / `Esc` | Undo / Redo / トラック画面へ戻る |
 
 ---
 

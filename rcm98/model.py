@@ -549,6 +549,9 @@ class Song:
     rhythm_assigns: list = field(default_factory=list)
     ctrl_names: dict = field(default_factory=dict)   # kind -> raw filename bytes
     ctrl_sysex: dict = field(default_factory=dict)   # kind -> [sysex bytes]
+    ctrl_raw: dict = field(default_factory=dict)     # kind -> bytearray
+    ctrl_paths: dict = field(default_factory=dict)   # kind -> str
+    ctrl_dirty: dict = field(default_factory=dict)   # kind -> bool
     gsd_part_tones: dict = field(default_factory=dict)
     # GSD part tones {channel: tone number}: the instruments a GS song
     # keeps in its GSD file instead of in-track program changes.
@@ -895,6 +898,15 @@ class UndoStack:
             "play_bias": song.play_bias,
             "rhythm_assigns": [dict(a) for a in song.rhythm_assigns],
             "user_sysex": list(song.user_sysex),
+            "ctrl_names": dict(song.ctrl_names),
+            "ctrl_raw": {k: bytearray(v) for k, v in song.ctrl_raw.items()},
+            "ctrl_paths": dict(song.ctrl_paths),
+            "ctrl_dirty": dict(song.ctrl_dirty),
+            "ctrl_sysex": {k: list(v) for k, v in song.ctrl_sysex.items()},
+            "gsd_part_tones": dict(song.gsd_part_tones),
+            "gsd_part_bends": dict(song.gsd_part_bends),
+            "gsd_part_params": copy.deepcopy(song.gsd_part_params),
+            "cm6_part_params": copy.deepcopy(song.cm6_part_params),
             "tracks": [
                 (t.midi_ch, t.key_shift, t.st_shift, t.mode, t.solo, t.memo,
                  [list(m) for m in t.measures], t.mix.clone())
@@ -928,6 +940,24 @@ class UndoStack:
             song.rhythm_assigns = [dict(a) for a in snap["rhythm_assigns"]]
         if "user_sysex" in snap:
             song.user_sysex = list(snap["user_sysex"])
+        if "ctrl_names" in snap:
+            song.ctrl_names = dict(snap["ctrl_names"])
+        if "ctrl_raw" in snap:
+            song.ctrl_raw = {k: bytearray(v) for k, v in snap["ctrl_raw"].items()}
+        if "ctrl_paths" in snap:
+            song.ctrl_paths = dict(snap["ctrl_paths"])
+        if "ctrl_dirty" in snap:
+            song.ctrl_dirty = dict(snap["ctrl_dirty"])
+        if "ctrl_sysex" in snap:
+            song.ctrl_sysex = {k: list(v) for k, v in snap["ctrl_sysex"].items()}
+        if "gsd_part_tones" in snap:
+            song.gsd_part_tones = dict(snap["gsd_part_tones"])
+        if "gsd_part_bends" in snap:
+            song.gsd_part_bends = dict(snap["gsd_part_bends"])
+        if "gsd_part_params" in snap:
+            song.gsd_part_params = copy.deepcopy(snap["gsd_part_params"])
+        if "cm6_part_params" in snap:
+            song.cm6_part_params = copy.deepcopy(snap["cm6_part_params"])
         if "audio_offset_ms" in snap:
             song.audio_offset_ms = float(snap["audio_offset_ms"])
         if "audio_latency_ms" in snap:

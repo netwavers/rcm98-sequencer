@@ -22,6 +22,7 @@ from . import (
     ai_assist,
     audio_analysis,
     audio_to_midi,
+    format_ctrl,
     format_project,
     format_rcp,
     format_rcp_export,
@@ -213,6 +214,7 @@ class SessionController:
     def attach_app(cls, app: Any) -> "SessionController":
         """Attach controller to a live curses TUI App instance (Mode B)."""
         def _on_mutated(label: str):
+            app.song_is_mt32 = bool(app.song.ctrl_sysex.get("CM6"))
             app._clamp_cursors()
             app._fix_field()
             if hasattr(app, "_invalidate_chords"):
@@ -2682,6 +2684,191 @@ class SessionController:
 
         return _err(f"invalid mixer_op {op!r} (expected 'list'|'set'|'batch_set'|'reset')")
 
+    # -- Control-file editor (GSD / CM6 / Bake-to-Track) -------------------
+    def _sync_ctrl_after_change(self, label: str, *, mark_dirty: bool = True) -> None:
+        format_ctrl.sync_ctrl_to_song(self.song)
+        self.player.song_kind = mt32gm.song_kind(self.song)
+        self._notify_mutated(label, refresh_player=True, mark_dirty=mark_dirty)
+
+    def ctrl_file_op(
+        self,
+        op: str = "info",
+        kind: str = "GSD",
+        path: str | None = None,
+        part: int | None = None,
+        note: int | None = None,
+        drum_map: int = 1,
+        params: dict[str, Any] | None = None,
+        track: int | None = None,
+        include_pc_cc: bool = True,
+        detach_ctrl: bool = True,
+    ) -> dict[str, Any]:
+        """Manage, edit, save, and bake GSD/CM6 control files.
+
+        op: 'info'|'create'|'load'|'save'|'set_system'|'set_part'|'set_drum'|'set_timbre_name'|'bake'
+        """
+        action = str(op or "info").lower().strip()
+        k = str(kind or "GSD").upper().strip()
+        pdict = dict(params or {})
+
+        if action == "info":
+            info: dict[str, Any] = {
+                "kinds": sorted(self.song.ctrl_raw.keys()),
+                "names": {
+                    ck: nm.decode("cp932", errors="replace").strip()
+                    for ck, nm in self.song.ctrl_names.items()
+                },
+                "paths": dict(self.song.ctrl_paths),
+                "dirty": {ck: bool(v) for ck, v in self.song.ctrl_dirty.items()},
+            }
+            if "GSD" in self.song.ctrl_raw:
+                graw = self.song.ctrl_raw["GSD"]
+                info["gsd_system"] = format_ctrl.gsd_get_system(graw)
+                info["gsd_parts"] = [format_ctrl.gsd_get_part(graw, i) for i in range(16)]
+                info["gsd_voice_reserve_total"] = format_ctrl.gsd_voice_reserve_total(graw)
+            if "CM6" in self.song.ctrl_raw:
+                craw = self.song.ctrl_raw["CM6"]
+                ck_sub = format_ctrl.detect_cm6_kind(craw) or "CM6"
+                info["cm6_system"] = format_ctrl.cm6_get_system(craw, ck_sub)
+                info["cm6_parts"] = [format_ctrl.cm6_get_part(craw, i, ck_sub) for i in range(9)]
+                info["cm6_partial_reserve_total"] = format_ctrl.cm6_partial_reserve_total(craw, ck_sub)
+            return _ok(**info)
+
+        if k not in ("GSD", "GSD2", "CM6"):
+            return _err(f"invalid control file kind {kind!r} (expected 'GSD'|'GSD2'|'CM6')")
+
+        if action == "create":
+            self.undo_stack.push(self.song, f"create {k}")
+            self.song.ctrl_raw[k] = (
+                format_ctrl.new_cm6_bytes() if k == "CM6" else format_ctrl.new_gsd_bytes()
+            )
+            ext = ".CM6" if k == "CM6" else ".GSD"
+            if not self.song.ctrl_names.get(k):
+                self.song.ctrl_names[k] = format_ctrl._make_ctrl_filename(self.song, ext)
+            self.song.ctrl_dirty[k] = True
+            self._sync_ctrl_after_change(f"CTRL create {k}")
+            return _ok(op="create", kind=k, size=len(self.song.ctrl_raw[k]))
+
+        if action == "load":
+            if not path:
+                return _err("load requires path")
+            self.undo_stack.push(self.song, f"load {k}")
+            try:
+                res = format_ctrl.load_ctrl_file(self.song, path, kind=None if not kind else k)
+            except (model.RcmError, OSError) as exc:
+                self.undo_stack.undo(self.song)
+                return _err(str(exc))
+            self._sync_ctrl_after_change(f"CTRL load {res['kind']}")
+            return _ok(op="load", **res)
+
+        if action == "save":
+            try:
+                res = format_ctrl.save_ctrl_file(self.song, k, path=path)
+            except (model.RcmError, OSError) as exc:
+                return _err(str(exc))
+            return _ok(op="save", **res)
+
+        raw = self.song.ctrl_raw.get(k)
+        if raw is None:
+            return _err(f"no {k} control data loaded (call op='create' or 'load' first)")
+
+        if action == "set_system":
+            self.undo_stack.push(self.song, f"edit {k} system")
+            if k == "CM6":
+                ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+                changed = format_ctrl.cm6_set_system(raw, ck_sub, **pdict)
+                data_out = format_ctrl.cm6_get_system(raw, ck_sub)
+            else:
+                changed = format_ctrl.gsd_set_system(raw, **pdict)
+                data_out = format_ctrl.gsd_get_system(raw)
+            if not changed:
+                self.undo_stack.undo(self.song)
+                return _ok(op="set_system", kind=k, changed=[], system=data_out)
+            self.song.ctrl_dirty[k] = True
+            self._sync_ctrl_after_change(f"CTRL {k} system")
+            return _ok(op="set_system", kind=k, changed=changed, system=data_out)
+
+        if action == "set_part":
+            if part is None:
+                return _err("set_part requires 1-based part")
+            pi = int(part) - 1
+            self.undo_stack.push(self.song, f"edit {k} P{part}")
+            if k == "CM6":
+                if not 0 <= pi <= 8:
+                    self.undo_stack.undo(self.song)
+                    return _err(f"CM6 part must be 1..9 (got {part})")
+                ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+                changed = format_ctrl.cm6_set_part(raw, pi, ck_sub, **pdict)
+                data_out = format_ctrl.cm6_get_part(raw, pi, ck_sub)
+            else:
+                if not 0 <= pi <= 15:
+                    self.undo_stack.undo(self.song)
+                    return _err(f"GSD part must be 1..16 (got {part})")
+                changed = format_ctrl.gsd_set_part(raw, pi, **pdict)
+                data_out = format_ctrl.gsd_get_part(raw, pi)
+            if not changed:
+                self.undo_stack.undo(self.song)
+                return _ok(op="set_part", kind=k, changed=[], part=data_out)
+            self.song.ctrl_dirty[k] = True
+            self._sync_ctrl_after_change(f"CTRL {k} P{pi + 1}")
+            return _ok(op="set_part", kind=k, changed=changed, part=data_out)
+
+        if action == "set_drum":
+            if note is None:
+                return _err("set_drum requires MIDI note number")
+            self.undo_stack.push(self.song, f"edit {k} drum {note}")
+            if k == "CM6":
+                ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+                ki = int(note) - 24
+                changed = format_ctrl.cm6_set_rhythm(raw, ki, ck_sub, **pdict)
+                data_out = format_ctrl.cm6_get_rhythm(raw, ki, ck_sub)
+            else:
+                mi = max(0, min(1, int(drum_map) - 1))
+                changed = format_ctrl.gsd_set_drum(raw, mi, int(note), **pdict)
+                data_out = format_ctrl.gsd_get_drum(raw, mi, int(note))
+            if not changed:
+                self.undo_stack.undo(self.song)
+                return _ok(op="set_drum", kind=k, changed=[], drum=data_out)
+            self.song.ctrl_dirty[k] = True
+            self._sync_ctrl_after_change(f"CTRL {k} drum {note}")
+            return _ok(op="set_drum", kind=k, changed=changed, drum=data_out)
+
+        if action == "set_timbre_name":
+            if k != "CM6":
+                return _err("set_timbre_name is only supported for CM6")
+            if part is None:
+                return _err("set_timbre_name requires 1-based slot in part (1..64)")
+            mi = int(part) - 1
+            if not 0 <= mi <= 63:
+                return _err(f"CM6 timbre memory slot must be 1..64 (got {part})")
+            ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+            self.undo_stack.push(self.song, f"CM6 MEM {mi + 1}")
+            nm = format_ctrl.cm6_set_timbre_name(raw, mi, str(pdict.get("name", "")), ck_sub)
+            self.song.ctrl_dirty[k] = True
+            self._sync_ctrl_after_change(f"CTRL CM6 MEM {mi + 1}")
+            return _ok(op="set_timbre_name", kind=k, slot=mi + 1, name=nm)
+
+        if action == "bake":
+            tidx = (int(track) - 1) if track is not None else None
+            self.undo_stack.push(self.song, f"bake {k}")
+            try:
+                res = format_ctrl.bake_ctrl_to_song(
+                    self.song, k,
+                    track_idx=tidx,
+                    include_pc_cc=bool(include_pc_cc),
+                    detach_ctrl=bool(detach_ctrl),
+                )
+            except model.RcmError as exc:
+                self.undo_stack.undo(self.song)
+                return _err(str(exc))
+            self._sync_ctrl_after_change(f"CTRL bake {k}")
+            return _ok(op="bake", **res)
+
+        return _err(
+            f"invalid ctrl_file_op {op!r} "
+            "(expected 'info'|'create'|'load'|'save'|'set_system'|'set_part'|'set_drum'|'set_timbre_name'|'bake')"
+        )
+
     # -- Unified dispatcher (used by IPC server & tests) ------------------
     _METHODS = frozenset({
         "song_new", "song_load", "song_save", "song_info", "song_config", "song_history",
@@ -2690,7 +2877,7 @@ class SessionController:
         "event_insert", "event_edit", "event_delete", "transform",
         "rhythm_matrix", "rcm_table",
         "player_transport", "player_config", "theory_analyze",
-        "audio_track_op", "audio_render", "mixer_op",
+        "audio_track_op", "audio_render", "mixer_op", "ctrl_file_op",
     })
 
     def dispatch(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -278,7 +278,7 @@ def _nibblize(values):
 
 def convert_gsd_to_sysex(buf: bytes):
     """Port of rcm2smf convertGsdToSysEx. Returns list of SysEx or None."""
-    if (not buf or len(buf) < 0x0A71
+    if (not buf or len(buf) < 0x0A6A
             or not buf[0x00:0x0D].startswith(b"COME ON MUSIC")
             or not buf[0x0E:0x1C].startswith(b"GS CONTROL 1.0")):
         return None
@@ -362,7 +362,7 @@ def parse_gsd_part_tones(buf: bytes):
     offset 1; the blocks are stored in the part order used by
     convert_gsd_to_sysex, where part 0 is the rhythm part
     (channel 10).  Returns None for an invalid GSD buffer."""
-    if (not buf or len(buf) < 0x0A71
+    if (not buf or len(buf) < 0x0A6A
             or not buf[0x00:0x0D].startswith(b"COME ON MUSIC")
             or not buf[0x0E:0x1C].startswith(b"GS CONTROL 1.0")):
         return None
@@ -382,7 +382,7 @@ def parse_gsd_part_bends(buf: bytes):
     part patch (file offset 0x42 within the block); its first byte
     is the bend range stored as 64 + semitones (66 = +2 default,
     76 = +12).  Returns None for an invalid GSD buffer."""
-    if (not buf or len(buf) < 0x0A71
+    if (not buf or len(buf) < 0x0A6A
             or not buf[0x00:0x0D].startswith(b"COME ON MUSIC")
             or not buf[0x0E:0x1C].startswith(b"GS CONTROL 1.0")):
         return None
@@ -404,7 +404,7 @@ def parse_gsd_part_params(buf: bytes):
       0 means Random in GS and is normalized to 64), 0x21 chorus (CC93),
       0x22 reverb (CC91), 0x42 bend (64 + semitones).
     Returns None for an invalid GSD buffer."""
-    if (not buf or len(buf) < 0x0A71
+    if (not buf or len(buf) < 0x0A6A
             or not buf[0x00:0x0D].startswith(b"COME ON MUSIC")
             or not buf[0x0E:0x1C].startswith(b"GS CONTROL 1.0")):
         return None
@@ -527,6 +527,9 @@ def _load_control_files(song: Song, song_path: bytes):
                 f"Control file is not a valid {kind} file: {disp} (ignored)")
             continue
         song.ctrl_sysex[kind] = sysexs
+        song.ctrl_raw[kind] = bytearray(data)
+        song.ctrl_paths[kind] = os.fsdecode(path)
+        song.ctrl_dirty[kind] = False
         if kind == "CM6" and cm6_kind is not None:
             cparams = parse_cm6_part_params(data, cm6_kind)
             if cparams:

@@ -485,6 +485,27 @@ def build_server(
             muted=muted, solo=solo, items=items,
         )
 
+    @mcp.tool()
+    def ctrl_file_op(
+        op: str = "info",
+        kind: str = "GSD",
+        path: str | None = None,
+        part: int | None = None,
+        note: int | None = None,
+        drum_map: int = 1,
+        params: dict[str, Any] | None = None,
+        track: int | None = None,
+        include_pc_cc: bool = True,
+        detach_ctrl: bool = True,
+    ) -> dict[str, Any]:
+        """Manage, edit, save, and bake GSD/CM6 control files. op: 'info'|'create'|'load'|'save'|'set_system'|'set_part'|'set_drum'|'set_timbre_name'|'bake'. kind: 'GSD'|'GSD2'|'CM6'. part is 1-based (GSD 1..16, CM6 1..9, CM6 timbre slot 1..64). 'bake' expands minimal DT1 SysEx (TR_EXCL) + PC/CC/RPN into the sequence and detaches the control file."""
+        return _call(
+            "ctrl_file_op",
+            op=op, kind=kind, path=path, part=part, note=note,
+            drum_map=drum_map, params=params, track=track,
+            include_pc_cc=include_pc_cc, detach_ctrl=detach_ctrl,
+        )
+
     # -- MCP Resources (3) ------------------------------------------------
     @mcp.resource("rcm98://song/summary")
     def song_summary_resource() -> str:

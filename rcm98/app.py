@@ -24,12 +24,13 @@ import threading
 import time
 from collections import deque
 
-from . import (ai_assist, audio_analysis, audio_to_midi, controller as ctrl_mod, format_project, format_rcp,
+from . import (ai_assist, audio_analysis, audio_to_midi, controller as ctrl_mod, format_ctrl,
+               format_project, format_rcp,
                format_rcp_export, format_smf, format_smf_export,
                ipc as ipc_mod, lane, mixer as mixer_mod, model, mt32gm,
                player as player_mod, render as render_mod, rhythm,
                synth_plugin as synth_plugin_mod, theory)
-from .instnames import GM_CATEGORIES, GM_NAMES, GS_DRUM_KIT_NAMES, MT32_NAMES, drum_kit_name
+from .instnames import GM_CATEGORIES, GM_DRUM_NAMES, GM_NAMES, GS_DRUM_KIT_NAMES, MT32_NAMES, drum_kit_name
 from .model import MEAS_END, TRACK_END, key_name, note_name
 from .player import Player
 
@@ -43,6 +44,8 @@ HELP_MATRIX = ("ARROWS:CELL SPC:HIT 1-3:VEL A:ADD-DRM R:ROLL J:JMP "
                "::M-OP ?:HELP Esc")
 HELP_AUDIO = ("LR:FLD +/-:ADJ Enter:EDIT A:CLIP+ C:MIDI X:DEL N:AUD "
               "[ ]:ZM Z:WIDE Esc")
+HELP_CTRL = ("1-5/Tab:TAB +-:±1 </>:±10 Enter:EDIT/PRG N:AUD W:SAVE F6:AS B:BAKE "
+             "Esc:BACK")
 
 AUDIO_CLIP_FIELDS = (
     "start_meas", "start_tick", "offset_ms",
@@ -118,6 +121,16 @@ HELP_LINES = [
     ("  0-9 / . / Enter          Direct numeric input (PAN: L25/R50/C/-1..1)", False),
     ("  T / Space / r / R        MUTE / SOLO / Reset field / Reset channel", False),
     ("  F1-F5 / U / Ctrl+R / Esc Transport / Undo / Redo / Back to Track", False),
+    ("", False),
+    ("GSD / CM6 CONTROL EDITOR (F8 -> 3:GSD / 4:CM6)", True),
+    ("  1-5 / Tab                Switch tab (PARTS/DETAIL/SYS/DRUM or MEM/PCM)", False),
+    ("  Arrows / [ / ]           Move cursor / Switch part or drum map", False),
+    ("  + / - / < / >            Adjust value +/-1 / +/-10 (live DT1 on ext MIDI)", False),
+    ("  Enter                    Instrument Picker (PRG/TIMBRE) or edit value/text", False),
+    ("  N / Space                Audition selected part with current params", False),
+    ("  W / F6 / L / I           Save / Save As / Load .gsd/.cm6 / Init factory", False),
+    ("  B                        Bake to Track (minimal DT1 SysEx + PC/CC, detach)", False),
+    ("  U / Ctrl+R / Esc         Undo / Redo / Back to Track screen", False),
 ]
 
 _PITCH_CLASS = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
@@ -235,6 +248,7 @@ class App:
         self._fb = None                # File browser state (LOAD / SAVE AS)
         self._inst_picker = None       # Instrument picker overlay (GM/MT-32)
         self._synth_picker = None      # Synth plugin picker overlay (F9 / F7->s)
+        self._ctrl = None              # GSD/CM6 control-file editor state
         self._ai_busy = False          # Background AI generation flag
         self._ai_gen = 0               # Generation token for cancellation
         self._ai_cancel = None         # threading.Event for active subprocess
@@ -626,6 +640,8 @@ class App:
             self._draw_track_screen(rows, cols)
         elif self.screen == "mixer":
             self._draw_mixer_screen(rows, cols)
+        elif self.screen == "ctrl_edit":
+            self._draw_ctrl_editor(rows, cols)
         elif self.screen == "audio_edit":
             self._draw_audio_edit_screen(rows, cols)
         else:
@@ -934,7 +950,11 @@ class App:
     def _open_inst_picker(self, mode, *, ch=0, initial_prog=0,
                           track_idx=0, measure_idx=0, event_idx=0):
         pk_ch = max(0, min(15, int(ch)))
-        if pk_ch == mt32gm.DRUM_CHANNEL:
+        if mode == "ctrl_gsd_prg":
+            bank_mode = "drum" if pk_ch == mt32gm.DRUM_CHANNEL else "gm"
+        elif mode == "ctrl_cm6_prg":
+            bank_mode = "mt32_gm" if self.player.gm_translate else "mt32"
+        elif pk_ch == mt32gm.DRUM_CHANNEL:
             bank_mode = "drum"
         elif mode == "override":
             bank_mode = (
@@ -1005,6 +1025,8 @@ class App:
     def _draw_inst_picker(self, rows, cols):
         pk = self._inst_picker
         mode_lbl = (
+            "GSD PRG" if pk["mode"] == "ctrl_gsd_prg" else
+            "CM6 PRG" if pk["mode"] == "ctrl_cm6_prg" else
             "TRK PRG" if pk["mode"] == "track_prg" else
             "OVERRIDE" if pk["mode"] == "override" else
             "EDIT PRG" if pk["mode"] == "event_edit" else "INS PRG"
@@ -1113,6 +1135,10 @@ class App:
                 self.status = f"PRG OVERRIDE CH{pk['ch'] + 1} -> {prog} {lbl}"
             elif mode == "track_prg":
                 self._set_track_program(pk["track_idx"], prog)
+            elif mode == "ctrl_gsd_prg":
+                self._ctrl_apply_gsd_part(pk["track_idx"], program=prog)
+            elif mode == "ctrl_cm6_prg":
+                self._ctrl_apply_cm6_part(pk["track_idx"], grp=prog // 64, num=prog % 64)
             else:
                 if not (0 <= pk["track_idx"] < len(self.song.tracks)):
                     return
@@ -1224,13 +1250,26 @@ class App:
                 pk["query"] += c
                 pk["idx"] = 0
 
-    # -- file manager overlay (LOAD / SAVE AS / AUDIO) --------------------
+    # -- file manager overlay (LOAD / SAVE AS / AUDIO / CTRL) -------------
     _FB_EXTS = (".rcp", ".r36", ".g36", ".mid", ".midi")
+    _FB_CTRL_EXTS = (".gsd", ".cm6", ".mtd")
     _FB_AUDIO_EXTS = format_project.AUDIO_INPUT_EXTS
 
     def _open_file_browser(self, mode):
         src = self.song.source_path or ""
-        if src:
+        if mode in ("ctrl_load", "ctrl_save") and self._ctrl is not None:
+            ck = self._ctrl["kind"]
+            cpath = self.song.ctrl_paths.get(ck, "")
+            if cpath:
+                start_dir = os.path.dirname(os.path.abspath(cpath))
+                select_name = os.path.basename(cpath) if mode == "ctrl_load" else ""
+            elif src:
+                start_dir = os.path.dirname(os.path.abspath(src))
+                select_name = ""
+            else:
+                start_dir = os.getcwd()
+                select_name = ""
+        elif src:
             start_dir = os.path.dirname(os.path.abspath(src))
             select_name = os.path.basename(src) if mode == "load" else ""
         else:
@@ -1243,20 +1282,31 @@ class App:
             select_name = ""
         if not os.path.isdir(start_dir):
             start_dir = os.getcwd()
-        def_name = os.path.basename(self._default_save_path()) if mode == "save" else ""
+        if mode == "save":
+            def_name = os.path.basename(self._default_save_path())
+        elif mode == "ctrl_save" and self._ctrl is not None:
+            ck = self._ctrl["kind"]
+            raw_nm = self.song.ctrl_names.get(ck, b"")
+            def_name = raw_nm.decode("cp932", errors="replace").strip() if raw_nm else f"UNTITLED.{ck}"
+        else:
+            def_name = ""
         self._fb = {
-            "mode": mode,                   # "load" | "save" | "audio_file" | "audio_clip" | "audio_dir"
+            "mode": mode,                   # "load" | "save" | "ctrl_load" | "ctrl_save" | "audio_*"
             "dir": start_dir,
             "entries": [],                  # [(name, is_dir, size)]
             "idx": 0,
             "filter": True,
-            "focus": "name" if mode == "save" else "list",
+            "focus": "name" if mode in ("save", "ctrl_save") else "list",
             "filename": def_name,
             "confirm_path": None,           # pending overwrite target
         }
         self._fb_refresh(select_name=select_name)
         if mode == "load":
             self.status = "LOAD: select file & Enter (BS:up, F:filter, Esc:cancel)"
+        elif mode == "ctrl_load":
+            self.status = "LOAD GSD/CM6: select file & Enter (BS:up, F:filter, Esc:cancel)"
+        elif mode == "ctrl_save":
+            self.status = "SAVE CTRL: type name (.gsd/.cm6) & Enter, or Tab to browse"
         elif mode == "save":
             self.status = "SAVE: type name & Enter, or Up/Down/Tab to browse dirs"
         elif mode == "audio_dir":
@@ -1286,7 +1336,9 @@ class App:
                     else:
                         exts = (self._FB_AUDIO_EXTS
                                 if fb["mode"] in ("audio_file", "audio_clip", "audio_dir")
-                                else self._FB_EXTS)
+                                else (self._FB_CTRL_EXTS
+                                      if fb["mode"] in ("ctrl_load", "ctrl_save")
+                                      else self._FB_EXTS))
                         if fb["filter"] and not name.lower().endswith(exts):
                             continue
                         try:
@@ -1322,6 +1374,8 @@ class App:
         tag_map = {
             "load": "LOAD FILE",
             "save": "SAVE AS",
+            "ctrl_load": "LOAD GSD/CM6",
+            "ctrl_save": "SAVE CTRL AS",
             "audio_file": "ADD AUDIO TRACK",
             "audio_clip": "ADD AUDIO CLIP",
             "audio_dir": "IMPORT STEM DIR",
@@ -1329,7 +1383,8 @@ class App:
         }
         tag = tag_map.get(mode, "FILE")
         flt = ("AUDIO" if mode in ("audio_file", "audio_clip", "audio_dir")
-               else "MIDI/RCP") if fb["filter"] else "ALL"
+               else ("GSD/CM6" if mode in ("ctrl_load", "ctrl_save")
+                     else "MIDI/RCP")) if fb["filter"] else "ALL"
         cur_dir = fb["dir"]
         max_dir_w = max(10, cols - len(tag) - len(flt) - 10)
         disp_dir = (cur_dir if len(cur_dir) <= max_dir_w
@@ -1343,7 +1398,8 @@ class App:
              f" {'NAME':<54} {'SIZE':>8}  TYPE", curses.A_BOLD, rows, cols)
 
         list_top = 2
-        bottom_reserved = 3 if mode == "save" else 2
+        is_save = mode in ("save", "ctrl_save")
+        bottom_reserved = 3 if is_save else 2
         list_h = max(1, rows - bottom_reserved - list_top)
         entries = fb["entries"]
         idx = fb["idx"]
@@ -1377,7 +1433,7 @@ class App:
                 attr = 0
             _put(self.win, list_top + vi, 0, line, attr, rows, cols)
 
-        if mode == "save":
+        if mode in ("save", "ctrl_save"):
             fy = rows - 3
             f_attr = (curses.A_REVERSE if fb["focus"] == "name"
                       else (curses.color_pair(3) if curses.has_colors() else curses.A_BOLD))
@@ -1385,7 +1441,7 @@ class App:
             _put(self.win, fy, 0, f" FILE: {fb['filename']}{cursor}",
                  f_attr, rows, cols)
 
-        if mode == "save":
+        if mode in ("save", "ctrl_save"):
             help_txt = "Tab:LIST/NAME Up/Dn:SEL Enter:OPEN/SAVE F:FILTER H:HOME Esc:CANCEL"
         elif mode == "audio_dir":
             help_txt = "Up/Dn:SEL Enter:OPEN I:IMPORT-DIR BS:UP F:FILTER H:HOME Esc:CANCEL"
@@ -1394,7 +1450,19 @@ class App:
         self._draw_status(rows, cols, help_txt)
 
     def _fb_do_save(self, dest):
+        fb = self._fb
         self._fb = None
+        if fb is not None and fb.get("mode") == "ctrl_save" and self._ctrl is not None:
+            ck = self._ctrl["kind"]
+            try:
+                res = format_ctrl.save_ctrl_file(self.song, ck, dest)
+                msg = f"SAVED {ck}: {os.path.basename(res['path'])} ({res['size']}B)"
+                if res.get("warnings"):
+                    msg += f" [WARN: {res['warnings'][0]}]"
+                self.status = msg
+            except (model.RcmError, OSError) as exc:
+                self.status = f"CTRL SAVE FAILED: {exc}"
+            return
         self._export_smf(dest_path=dest)
 
     def _handle_fb_key(self, key):
@@ -1413,16 +1481,18 @@ class App:
             self.status = "LOAD cancelled" if fb["mode"] == "load" else "SAVE cancelled"
             return
 
-        if fb["mode"] == "save" and key == 9:  # Tab toggles list <-> filename
+        if fb["mode"] in ("save", "ctrl_save") and key == 9:  # Tab toggles list <-> filename
             fb["focus"] = "list" if fb["focus"] == "name" else "name"
             self.status = ("FILE BROWSER: browse directories (Tab=edit name)"
                            if fb["focus"] == "list"
-                           else "FILENAME: type name (.mid/.rcp/.g36/.wav/.mp3/.flac/.ogg) & Enter")
+                           else ("FILENAME: type name (.gsd/.cm6) & Enter"
+                                 if fb["mode"] == "ctrl_save"
+                                 else "FILENAME: type name (.mid/.rcp/.g36/.wav/.mp3/.flac/.ogg) & Enter"))
             return
 
         entries = fb["entries"]
         rows, _cols = self.win.getmaxyx()
-        list_h = max(1, rows - (3 if fb["mode"] == "save" else 2) - 2)
+        list_h = max(1, rows - (3 if fb["mode"] in ("save", "ctrl_save") else 2) - 2)
 
         # Navigation keys switch to list focus automatically in save mode.
         if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE,
@@ -1445,7 +1515,7 @@ class App:
             return
 
         # Save mode filename input focus
-        if fb["mode"] == "save" and fb["focus"] == "name":
+        if fb["mode"] in ("save", "ctrl_save") and fb["focus"] == "name":
             if key in (curses.KEY_ENTER, 10, 13):
                 raw = os.path.expanduser(fb["filename"].strip())
                 if not raw:
@@ -1484,7 +1554,8 @@ class App:
             fb["filter"] = not fb["filter"]
             self._fb_refresh()
             lbl = ("AUDIO" if fb["mode"] in ("audio_file", "audio_clip", "audio_dir")
-                   else "MIDI/RCP") if fb["filter"] else "ALL FILES"
+                   else ("GSD/CM6" if fb["mode"] in ("ctrl_load", "ctrl_save")
+                         else "MIDI/RCP")) if fb["filter"] else "ALL FILES"
             self.status = f"FILTER: {lbl}"
             return
         if fb["mode"] == "audio_dir" and key in (ord("i"), ord("I")):
@@ -1551,6 +1622,24 @@ class App:
                     return
                 self._fb = None
                 self._load_new_song(song, f"LOADED: {full}")
+            elif fb["mode"] == "ctrl_load":
+                want = self._ctrl["kind"] if self._ctrl is not None else None
+                self._push_undo(f"load {want or 'ctrl'}")
+                try:
+                    res = format_ctrl.load_ctrl_file(self.song, full, kind=want)
+                except (model.RcmError, OSError) as exc:
+                    self.undo_stack.undo(self.song)
+                    self.status = f"CTRL LOAD FAILED: {exc}"
+                    return
+                if self._ctrl is not None:
+                    self._ctrl["kind"] = res["kind"]
+                    self._ctrl["row"] = 0
+                    self._ctrl["col"] = 0
+                    self._ctrl["scroll"] = 0
+                self._sync_ctrl_state()
+                self.dirty = True
+                self._fb = None
+                self.status = f"LOADED {res['kind']}: {os.path.basename(res['path'])} ({res['size']}B)"
             elif fb["mode"] == "audio_file":
                 tname = os.path.splitext(name)[0]
                 self._push_undo(f"add audio {tname}")
@@ -1613,7 +1702,7 @@ class App:
                 fb["focus"] = "name"
                 self.status = f"Selected {name} (Enter=save, or edit name)"
             return
-        if fb["mode"] == "save" and key in (ord("e"), ord("E")):
+        if fb["mode"] in ("save", "ctrl_save") and key in (ord("e"), ord("E")):
             fb["focus"] = "name"
             self.status = "FILENAME: edit name & Enter"
 
@@ -2465,6 +2554,808 @@ class App:
             return
         if 32 <= key < 127 and chr(key) in "0123456789.lLrRcC":
             self._start_input("mix_val", buf=chr(key), mix_kind=kind, mix_idx=idx, mix_field=self.mixer_field)
+            return
+
+    # -- GSD / CM6 Control-File Editor (Option 1 + Bake-to-Track) ---------
+    _GSD_PART_COLS = [
+        ("rx_ch", "CH", 0, 16),
+        ("bank_msb", "BNK", 0, 127),
+        ("program", "PRG", 0, 127),
+        ("volume", "VOL", 0, 127),
+        ("pan", "PAN", 0, 127),
+        ("reverb", "REV", 0, 127),
+        ("chorus", "CHO", 0, 127),
+        ("bend", "BND", 0, 24),
+        ("voice_reserve", "RSV", 0, 24),
+        ("rhythm_mode", "MODE", 0, 2),
+    ]
+    _GSD_DETAIL_FIELDS = [
+        ("key_shift", "Key Shift (semis)", -24, 24),
+        ("mono_poly", "Mono(0) / Poly(1)", 0, 1),
+        ("assign_mode", "Assign Mode (0-2)", 0, 2),
+        ("rhythm_mode", "Rhythm Mode (0:OFF 1:M1 2:M2)", 0, 2),
+        ("vel_depth", "Velocity Sense Depth", 0, 127),
+        ("vel_offset", "Velocity Sense Offset", 0, 127),
+        ("key_low", "Key Range Low (0-127)", 0, 127),
+        ("key_high", "Key Range High (0-127)", 0, 127),
+        ("cc1", "CC1 Controller #", 0, 127),
+        ("cc2", "CC2 Controller #", 0, 127),
+        ("vib_rate", "Vibrato Rate (-50..+50)", -50, 50),
+        ("vib_depth", "Vibrato Depth (-50..+50)", -50, 50),
+        ("vib_delay", "Vibrato Delay (-50..+50)", -50, 50),
+        ("tvf_cutoff", "TVF Cutoff (-50..+50)", -50, 50),
+        ("tvf_res", "TVF Resonance (-50..+50)", -50, 50),
+        ("env_attack", "Env Attack (-50..+50)", -50, 50),
+        ("env_decay", "Env Decay (-50..+50)", -50, 50),
+        ("env_release", "Env Release (-50..+50)", -50, 50),
+    ]
+    _GSD_SYS_FIELDS = [
+        ("master_vol", "Master Volume", 0, 127),
+        ("master_key", "Master Key Shift", -24, 24),
+        ("master_pan", "Master Pan (64=C)", 1, 127),
+        ("rev_macro", "Reverb Macro (0-7)", 0, 7),
+        ("rev_char", "Reverb Character", 0, 7),
+        ("rev_pre_lpf", "Reverb Pre-LPF", 0, 7),
+        ("rev_level", "Reverb Level", 0, 127),
+        ("rev_time", "Reverb Time", 0, 127),
+        ("rev_delay_fb", "Reverb Delay FB", 0, 127),
+        ("rev_send_cho", "Reverb Send->Chorus", 0, 127),
+        ("cho_macro", "Chorus Macro (0-7)", 0, 7),
+        ("cho_pre_lpf", "Chorus Pre-LPF", 0, 7),
+        ("cho_level", "Chorus Level", 0, 127),
+        ("cho_fb", "Chorus Feedback", 0, 127),
+        ("cho_delay", "Chorus Delay", 0, 127),
+        ("cho_rate", "Chorus Rate", 0, 127),
+        ("cho_depth", "Chorus Depth", 0, 127),
+        ("cho_send_rev", "Chorus Send->Reverb", 0, 127),
+    ]
+    _GSD_DRUM_COLS = [
+        ("level", "LVL", 0, 127),
+        ("pan", "PAN", 0, 127),
+        ("reverb", "REV", 0, 127),
+        ("chorus", "CHO", 0, 127),
+    ]
+    _CM6_PART_COLS = [
+        ("midi_ch", "CH", 0, 16),
+        ("grp", "GRP", 0, 3),
+        ("num", "NUM", 0, 63),
+        ("level", "LVL", 0, 100),
+        ("pan", "PAN", 0, 14),
+        ("bend", "BND", 0, 24),
+        ("reverb_on", "REV", 0, 1),
+        ("key_shift", "KEY", -24, 24),
+        ("partial_reserve", "RSV", 0, 32),
+    ]
+    _CM6_SYS_FIELDS = [
+        ("comment", "Comment (64B)", 0, 0),
+        ("master_tune", "Master Tune (0-127)", 0, 127),
+        ("master_vol", "Master Volume (0-100)", 0, 100),
+        ("rev_mode", "Reverb Mode (0-3)", 0, 3),
+        ("rev_time", "Reverb Time (0-7)", 0, 7),
+        ("rev_level", "Reverb Level (0-7)", 0, 7),
+    ]
+    _CM6_RHY_COLS = [
+        ("timbre", "TIM", 0, 127),
+        ("level", "LVL", 0, 100),
+        ("pan", "PAN", 0, 14),
+        ("reverb_on", "REV", 0, 1),
+    ]
+    _CM6_PCM_COLS = [
+        ("midi_ch", "CH", 0, 16),
+        ("grp", "GRP", 0, 1),
+        ("num", "NUM", 0, 127),
+        ("level", "LVL", 0, 100),
+        ("pan", "PAN", 0, 127),
+        ("bend", "BND", 0, 24),
+        ("reverb_on", "REV", 0, 1),
+        ("key_shift", "KEY", -12, 12),
+        ("partial_reserve", "RSV", 0, 32),
+    ]
+
+    def _sync_ctrl_state(self, refresh_player=True):
+        format_ctrl.sync_ctrl_to_song(self.song)
+        self.song_is_mt32 = bool(self.song.ctrl_sysex.get("CM6"))
+        self.player.song_kind = mt32gm.song_kind(self.song)
+        if refresh_player and self.player.state != "playing":
+            self.player.refresh()
+
+    def _open_ctrl_editor(self, kind):
+        k = "CM6" if str(kind).upper() == "CM6" else "GSD"
+        existed = k in self.song.ctrl_raw
+        format_ctrl.ensure_ctrl_buffer(self.song, k)
+        self._sync_ctrl_state(refresh_player=not existed)
+        self._ctrl = {
+            "kind": k,
+            "tab": 0,
+            "row": 0,
+            "col": 0,
+            "part_idx": 0,
+            "scroll": 0,
+            "drum_map": 0,
+        }
+        self.screen = "ctrl_edit"
+        if existed:
+            nm = self.song.ctrl_names.get(k, b"").decode("cp932", errors="replace").strip()
+            self.status = f"{k} EDITOR: {nm or k} (B:Bake to Track, W:Save)"
+        else:
+            self.dirty = True
+            self.status = f"Created Init {k} template (W:Save, F6:Save As, B:Bake)"
+
+    def _ctrl_send_live_sysex(self, sx):
+        if sx is None:
+            return
+        if self.player.has_audio_return():
+            return
+        try:
+            self.player.backend.send_sysex(sx)
+        except Exception:
+            pass
+
+    def _ctrl_apply_gsd_part(self, pi, **kwargs):
+        raw = self.song.ctrl_raw.get("GSD")
+        if raw is None:
+            return
+        self._push_undo(f"GSD P{pi + 1}")
+        changed = format_ctrl.gsd_set_part(raw, pi, **kwargs)
+        if not changed:
+            self.undo_stack.undo(self.song)
+            return
+        self.song.ctrl_dirty["GSD"] = True
+        self.dirty = True
+        self._sync_ctrl_state()
+        for f in changed:
+            self._ctrl_send_live_sysex(format_ctrl.gsd_dt1_for_part(raw, pi, f))
+        p = format_ctrl.gsd_get_part(raw, pi)
+        summary = " ".join(f"{f}={p.get(f)}" for f in changed)
+        self.status = f"GSD P{pi + 1}: {summary}"
+
+    def _ctrl_apply_cm6_part(self, pi, **kwargs):
+        raw = self.song.ctrl_raw.get("CM6")
+        if raw is None:
+            return
+        self._push_undo(f"CM6 P{pi + 1}")
+        changed = format_ctrl.cm6_set_part(raw, pi, **kwargs)
+        if not changed:
+            self.undo_stack.undo(self.song)
+            return
+        self.song.ctrl_dirty["CM6"] = True
+        self.dirty = True
+        self._sync_ctrl_state()
+        self._ctrl_send_live_sysex(format_ctrl.cm6_dt1_for_part(raw, pi))
+        if "midi_ch" in changed or "partial_reserve" in changed:
+            self._ctrl_send_live_sysex(format_ctrl.cm6_dt1_for_system(raw))
+        p = format_ctrl.cm6_get_part(raw, pi)
+        summary = " ".join(f"{f}={p.get(f)}" for f in changed)
+        self.status = f"CM6 {p['label']}: {summary}"
+
+    @staticmethod
+    def _fmt_gs_pan(pan):
+        v = int(pan)
+        if v == 0:
+            return "RND"
+        if v == 64:
+            return " C "
+        return f"L{64 - v:<2}" if v < 64 else f"R{v - 64:<2}"
+
+    @staticmethod
+    def _fmt_mt_pan(pan):
+        v = int(pan)
+        if v == 7:
+            return " C "
+        return f"R{7 - v:<2}" if v < 7 else f"L{v - 7:<2}"
+
+    def _ctrl_audition(self):
+        st = self._ctrl
+        if st is None:
+            return
+        ck = st["kind"]
+        raw = self.song.ctrl_raw.get(ck)
+        if raw is None:
+            return
+        if ck == "GSD":
+            pi = st["part_idx"] if st["tab"] == 1 else (st["row"] if st["tab"] == 0 else 0)
+            p = format_ctrl.gsd_get_part(raw, pi)
+            ch = format_ctrl.gsd_part_to_ch(pi)
+            if st["tab"] == 3:
+                note = 27 + max(0, min(81, st["row"]))
+                self.player.play_note(mt32gm.DRUM_CHANNEL, note, 105, dur=0.3)
+                self.status = f"AUDITION DRUM note={note} ({GM_DRUM_NAMES.get(note, '')})"
+                return
+            note = 36 if ch == mt32gm.DRUM_CHANNEL else 60
+            self.player.play_note(ch, note, 100, dur=0.35, program=p["program"])
+            self.status = f"AUDITION GSD P{pi + 1} CH{ch + 1} PRG:{p['program']}"
+        else:
+            pi = max(0, min(8, st["row"] if st["tab"] == 0 else st["part_idx"]))
+            p = format_ctrl.cm6_get_part(raw, pi)
+            ch = 9 if pi == 8 else (p["midi_ch"] if 0 <= p["midi_ch"] < 16 else pi)
+            if st["tab"] == 2:
+                note = 24 + st["row"]
+                self.player.play_note(mt32gm.DRUM_CHANNEL, note, 100, dur=0.3)
+                self.status = f"AUDITION CM6 RHY note={note}"
+                return
+            raw_prog = p["program"]
+            send_prog = (
+                mt32gm.map_program(ch, raw_prog)
+                if (self.player.gm_translate and raw_prog is not None)
+                else raw_prog
+            )
+            note = 36 if ch == mt32gm.DRUM_CHANNEL else 60
+            self.player.play_note(ch, note, 100, dur=0.35, program=send_prog)
+            self.status = f"AUDITION CM6 {p['label']} CH{ch + 1} {p['timbre_name']}"
+
+    def _draw_ctrl_editor(self, rows, cols):
+        st = self._ctrl
+        if st is None:
+            return
+        ck = st["kind"]
+        raw = self.song.ctrl_raw.get(ck)
+        if raw is None:
+            return
+        nm = self.song.ctrl_names.get(ck, b"").decode("cp932", errors="replace").strip() or ck
+        mark = "*" if self.song.ctrl_dirty.get(ck) else ""
+        tab = st["tab"]
+        if ck == "GSD":
+            tabs = ["1:PARTS", "2:DETAIL", "3:SYS/FX", "4:DRUM"]
+            rsv = format_ctrl.gsd_voice_reserve_total(raw)
+            rsv_max = 24
+        else:
+            tabs = ["1:PARTS", "2:SYS", "3:RHY", "4:MEM", "5:PCM"]
+            rsv = format_ctrl.cm6_partial_reserve_total(raw)
+            rsv_max = 32
+
+        tab_s = " ".join(f"[{t}]" if i == tab else f" {t} " for i, t in enumerate(tabs))
+        top_l = f" {ck} [{nm}{mark}] {tab_s}"
+        top_r = f" RSV:{rsv}/{rsv_max} "
+        pad = max(0, cols - len(top_l) - len(top_r))
+        _put(self.win, 0, 0, top_l + " " * pad + top_r,
+             curses.A_REVERSE | (curses.color_pair(2) if (rsv > rsv_max and curses.has_colors()) else 0),
+             rows, cols)
+
+        body_top = 2
+        body_h = max(1, rows - 2 - body_top)
+
+        if ck == "GSD":
+            if tab == 0:
+                hdr = " PRT  CH BNK PRG INSTRUMENT         VOL PAN REV CHO BND RSV MODE"
+                _put(self.win, 1, 0, hdr, curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(15, st["row"]))
+                st["col"] = max(0, min(len(self._GSD_PART_COLS) - 1, st["col"]))
+                st["part_idx"] = st["row"]
+                for pi in range(min(16, body_h)):
+                    p = format_ctrl.gsd_get_part(raw, pi)
+                    y = body_top + pi
+                    is_d = (pi == 9)
+                    iname = drum_kit_name(p["program"]) if is_d else GM_NAMES[p["program"] & 0x7F]
+                    ch_s = "OFF" if p["rx_ch"] >= 16 else f"{p['rx_ch'] + 1:>2}"
+                    mode_s = format_ctrl.GSD_RHYTHM_MODES[p["rhythm_mode"]]
+                    cells = [
+                        f"{ch_s:>3}",
+                        f"{p['bank_msb']:>3}",
+                        f"{p['program']:>3}",
+                        f"{p['volume']:>3}",
+                        f"{self._fmt_gs_pan(p['pan']):>3}",
+                        f"{p['reverb']:>3}",
+                        f"{p['chorus']:>3}",
+                        f"±{p['bend']:<2}",
+                        f"{p['voice_reserve']:>3}",
+                        f"{mode_s:<4}",
+                    ]
+                    x = 0
+                    lbl = f" P{pi + 1:<2} "
+                    row_attr = curses.A_BOLD if pi == st["row"] else 0
+                    _put(self.win, y, x, lbl, row_attr, rows, cols)
+                    x += len(lbl)
+                    for ci, txt in enumerate(cells):
+                        if ci == 3:
+                            nm_txt = f"{_clip_cols(iname, 18):<18} "
+                            _put(self.win, y, x, nm_txt, row_attr, rows, cols)
+                            x += 19
+                        c_attr = curses.A_REVERSE if (pi == st["row"] and ci == st["col"]) else row_attr
+                        _put(self.win, y, x, txt, c_attr, rows, cols)
+                        x += len(txt)
+                        _put(self.win, y, x, " ", row_attr, rows, cols)
+                        x += 1
+            elif tab == 1:
+                pi = max(0, min(15, st["part_idx"]))
+                p = format_ctrl.gsd_get_part(raw, pi)
+                iname = drum_kit_name(p["program"]) if pi == 9 else GM_NAMES[p["program"] & 0x7F]
+                _put(self.win, 1, 0,
+                     f" PART P{pi + 1} (CH{pi + 1}) [{iname[:24]}]  ([/]:prev/next part)",
+                     curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(len(self._GSD_DETAIL_FIELDS) - 1, st["row"]))
+                start = max(0, min(st["row"] - body_h + 1, len(self._GSD_DETAIL_FIELDS) - body_h))
+                start = max(0, start)
+                for vi in range(min(body_h, len(self._GSD_DETAIL_FIELDS) - start)):
+                    fi = start + vi
+                    key, label, _lo, _hi = self._GSD_DETAIL_FIELDS[fi]
+                    val = p[key]
+                    if key == "mono_poly":
+                        disp = f"{val} ({'POLY' if val else 'MONO'})"
+                    elif key == "rhythm_mode":
+                        disp = f"{val} ({format_ctrl.GSD_RHYTHM_MODES[val]})"
+                    elif key == "assign_mode":
+                        disp = f"{val} ({format_ctrl.GSD_ASSIGN_MODES[val]})"
+                    else:
+                        disp = f"{val:+d}" if _lo < 0 else str(val)
+                    attr = curses.A_REVERSE if fi == st["row"] else 0
+                    _put(self.win, body_top + vi, 0, f"  {label:<32} : {disp:<16}", attr, rows, cols)
+            elif tab == 2:
+                sys_p = format_ctrl.gsd_get_system(raw)
+                rev_nm = format_ctrl.GSD_REVERB_MACROS[sys_p["rev_macro"]]
+                cho_nm = format_ctrl.GSD_CHORUS_MACROS[sys_p["cho_macro"]]
+                _put(self.win, 1, 0,
+                     f" SYSTEM / MASTER / FX   Rev:{rev_nm}  Cho:{cho_nm}",
+                     curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(len(self._GSD_SYS_FIELDS) - 1, st["row"]))
+                for vi in range(min(body_h, len(self._GSD_SYS_FIELDS))):
+                    key, label, lo, _hi = self._GSD_SYS_FIELDS[vi]
+                    val = sys_p[key]
+                    extra = ""
+                    if key == "rev_macro":
+                        extra = f" ({format_ctrl.GSD_REVERB_MACROS[val]})"
+                    elif key == "cho_macro":
+                        extra = f" ({format_ctrl.GSD_CHORUS_MACROS[val]})"
+                    disp = (f"{val:+d}" if lo < 0 else str(val)) + extra
+                    attr = curses.A_REVERSE if vi == st["row"] else 0
+                    _put(self.win, body_top + vi, 0, f"  {label:<28} : {disp:<22}", attr, rows, cols)
+            else:
+                mi = st["drum_map"] & 1
+                _put(self.win, 1, 0,
+                     f" DRUM MAP {mi + 1} ([/]:MAP1/2)   NOTE  NAME                     LVL  PAN  REV  CHO",
+                     curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(81, st["row"]))
+                st["col"] = max(0, min(3, st["col"]))
+                start = max(0, min(st["row"] - body_h + 1, 82 - body_h))
+                start = max(0, start)
+                for vi in range(min(body_h, 82 - start)):
+                    ni = start + vi
+                    nn = 27 + ni
+                    d = format_ctrl.gsd_get_drum(raw, mi, nn)
+                    nm_d = GM_DRUM_NAMES.get(nn, note_name(nn))
+                    row_attr = curses.A_BOLD if ni == st["row"] else 0
+                    y = body_top + vi
+                    _put(self.win, y, 0, f"   {nn:>3} ({note_name(nn):<3}) {_clip_cols(nm_d, 22):<22} ",
+                         row_attr, rows, cols)
+                    x = 34
+                    cells = [
+                        f"{d['level']:>3}",
+                        f"{self._fmt_gs_pan(d['pan']):>3}",
+                        f"{d['reverb']:>3}",
+                        f"{d['chorus']:>3}",
+                    ]
+                    for ci, txt in enumerate(cells):
+                        c_attr = curses.A_REVERSE if (ni == st["row"] and ci == st["col"]) else row_attr
+                        _put(self.win, y, x, txt, c_attr, rows, cols)
+                        x += 5
+        else:
+            # CM6 / MTD
+            ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+            if tab == 0:
+                hdr = " PRT  CH GRP NUM TIMBRE     GM-MAP           LVL PAN BND REV KEY RSV"
+                _put(self.win, 1, 0, hdr, curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(8, st["row"]))
+                st["col"] = max(0, min(len(self._CM6_PART_COLS) - 1, st["col"]))
+                st["part_idx"] = st["row"]
+                for pi in range(min(9, body_h)):
+                    p = format_ctrl.cm6_get_part(raw, pi, ck_sub)
+                    y = body_top + pi
+                    ch_s = "OFF" if p["midi_ch"] >= 16 else f"{p['midi_ch'] + 1:>2}"
+                    grp_s = format_ctrl.CM6_TIMBRE_GROUPS[p["grp"]]
+                    gm_s = (
+                        GM_NAMES[p["gm_program"] & 0x7F]
+                        if (pi < 8 and p["gm_program"] is not None)
+                        else ("Drum Kit" if pi == 8 else "(user/rhy)")
+                    )
+                    row_attr = curses.A_BOLD if pi == st["row"] else 0
+                    _put(self.win, y, 0, f" {p['label']:<3} ", row_attr, rows, cols)
+                    x = 5
+                    pre_cells = [f"{ch_s:>3}", f"{grp_s:<3}", f"{p['num']:>3}"]
+                    for ci, txt in enumerate(pre_cells):
+                        c_attr = curses.A_REVERSE if (pi == st["row"] and ci == st["col"]) else row_attr
+                        _put(self.win, y, x, txt, c_attr, rows, cols)
+                        x += len(txt) + 1
+                    _put(self.win, y, x, f"{_clip_cols(p['timbre_name'], 10):<10} ", row_attr, rows, cols)
+                    x += 11
+                    _put(self.win, y, x, f"{_clip_cols(gm_s, 16):<16} ", row_attr, rows, cols)
+                    x += 17
+                    post_cells = [
+                        f"{p['level']:>3}",
+                        f"{self._fmt_mt_pan(p['pan']):>3}",
+                        f"±{p['bend']:<2}",
+                        f"{'ON ' if p['reverb_on'] else 'OFF'}",
+                        f"{p['key_shift']:+3d}",
+                        f"{p['partial_reserve']:>3}",
+                    ]
+                    for j, txt in enumerate(post_cells):
+                        ci = 3 + j
+                        c_attr = curses.A_REVERSE if (pi == st["row"] and ci == st["col"]) else row_attr
+                        _put(self.win, y, x, txt, c_attr, rows, cols)
+                        x += len(txt) + 1
+            elif tab == 1:
+                sys_p = format_ctrl.cm6_get_system(raw, ck_sub)
+                rev_nm = format_ctrl.CM6_REVERB_MODES[sys_p["rev_mode"]]
+                _put(self.win, 1, 0,
+                     f" {ck_sub} LA SYSTEM   Rev:{rev_nm}  PartialReserve:{rsv}/32",
+                     curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(len(self._CM6_SYS_FIELDS) - 1, st["row"]))
+                for vi, (key, label, _lo, _hi) in enumerate(self._CM6_SYS_FIELDS):
+                    if key == "comment":
+                        disp = sys_p["comment"] or "(empty)"
+                    elif key == "rev_mode":
+                        disp = f"{sys_p['rev_mode']} ({rev_nm})"
+                    else:
+                        disp = str(sys_p[key])
+                    attr = curses.A_REVERSE if vi == st["row"] else 0
+                    _put(self.win, body_top + vi, 0, f"  {label:<24} : {_clip_cols(disp, 48)}", attr, rows, cols)
+            elif tab == 2:
+                n_rhy = format_ctrl.cm6_rhythm_count(raw, ck_sub)
+                _put(self.win, 1, 0,
+                     f" LA RHYTHM ({n_rhy:>2}k)  {'NOTE':<16}TIM  LVL  PAN  REV",
+                     curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(n_rhy - 1, st["row"]))
+                st["col"] = max(0, min(3, st["col"]))
+                start = max(0, min(st["row"] - body_h + 1, n_rhy - body_h))
+                start = max(0, start)
+                for vi in range(min(body_h, n_rhy - start)):
+                    ki = start + vi
+                    r = format_ctrl.cm6_get_rhythm(raw, ki, ck_sub)
+                    nn = r["note"]
+                    nm_d = GM_DRUM_NAMES.get(nn, "")
+                    row_attr = curses.A_BOLD if ki == st["row"] else 0
+                    y = body_top + vi
+                    _put(self.win, y, 0,
+                         f"  {nn:>3} ({note_name(nn):<3}) {_clip_cols(nm_d, 21):<21} ",
+                         row_attr, rows, cols)
+                    x = 34
+                    cells = [
+                        f"{r['timbre']:>3}",
+                        f"{r['level']:>3}",
+                        f"{self._fmt_mt_pan(r['pan']):>3}",
+                        f"{'ON ' if r['reverb_on'] else 'OFF'}",
+                    ]
+                    for ci, txt in enumerate(cells):
+                        c_attr = curses.A_REVERSE if (ki == st["row"] and ci == st["col"]) else row_attr
+                        _put(self.win, y, x, txt, c_attr, rows, cols)
+                        x += 5
+            elif tab == 3:
+                _put(self.win, 1, 0,
+                     " LA TIMBRE MEMORY (64 User RAM Slots, Enter=Edit 10-char Name)",
+                     curses.A_BOLD, rows, cols)
+                st["row"] = max(0, min(63, st["row"]))
+                start = max(0, min(st["row"] - body_h + 1, 64 - body_h))
+                start = max(0, start)
+                for vi in range(min(body_h, 64 - start)):
+                    mi = start + vi
+                    tnm = format_ctrl.cm6_get_timbre_name(raw, mi, ck_sub)
+                    attr = curses.A_REVERSE if mi == st["row"] else 0
+                    _put(self.win, body_top + vi, 0, f"  MEM {mi:>2} ({128 + mi:>3}) : [{tnm}]", attr, rows, cols)
+            else:
+                if ck_sub != "CM6":
+                    _put(self.win, 1, 0, " PCM (CM-32P)", curses.A_BOLD, rows, cols)
+                    _put(self.win, body_top + 1, 2, "MTD (MT-32) file has no PCM section.", 0, rows, cols)
+                else:
+                    _put(self.win, 1, 0,
+                         " CM-32P PCM PARTS   CH GRP NUM LVL PAN BND REV KEY RSV",
+                         curses.A_BOLD, rows, cols)
+                    st["row"] = max(0, min(5, st["row"]))
+                    st["col"] = max(0, min(len(self._CM6_PCM_COLS) - 1, st["col"]))
+                    for pi in range(min(6, body_h)):
+                        p = format_ctrl.cm6_get_pcm_part(raw, pi)
+                        row_attr = curses.A_BOLD if pi == st["row"] else 0
+                        y = body_top + pi
+                        ch_s = "OFF" if p["midi_ch"] >= 16 else f"{p['midi_ch'] + 1:>2}"
+                        cells = [
+                            f"{ch_s:>3}",
+                            f"{'CRD' if p['grp'] else 'INT'}",
+                            f"{p['num']:>3}",
+                            f"{p['level']:>3}",
+                            f"{self._fmt_gs_pan(p['pan']):>3}",
+                            f"±{p['bend']:<2}",
+                            f"{'ON ' if p['reverb_on'] else 'OFF'}",
+                            f"{p['key_shift']:+3d}",
+                            f"{p['partial_reserve']:>3}",
+                        ]
+                        _put(self.win, y, 0, f"  PCM{pi + 1:<2}            ", row_attr, rows, cols)
+                        x = 19
+                        for ci, txt in enumerate(cells):
+                            c_attr = curses.A_REVERSE if (pi == st["row"] and ci == st["col"]) else row_attr
+                            _put(self.win, y, x, txt, c_attr, rows, cols)
+                            x += 4
+        self._draw_status(rows, cols, HELP_CTRL)
+
+    def _ctrl_adjust(self, delta):
+        st = self._ctrl
+        if st is None:
+            return
+        ck = st["kind"]
+        raw = self.song.ctrl_raw.get(ck)
+        if raw is None:
+            return
+        tab = st["tab"]
+        if ck == "GSD":
+            if tab == 0:
+                pi = st["row"]
+                field, _lbl, lo, hi = self._GSD_PART_COLS[st["col"]]
+                cur = format_ctrl.gsd_get_part(raw, pi)[field]
+                self._ctrl_apply_gsd_part(pi, **{field: max(lo, min(hi, cur + delta))})
+            elif tab == 1:
+                pi = st["part_idx"]
+                field, _lbl, lo, hi = self._GSD_DETAIL_FIELDS[st["row"]]
+                cur = format_ctrl.gsd_get_part(raw, pi)[field]
+                self._ctrl_apply_gsd_part(pi, **{field: max(lo, min(hi, cur + delta))})
+            elif tab == 2:
+                field, _lbl, lo, hi = self._GSD_SYS_FIELDS[st["row"]]
+                cur = format_ctrl.gsd_get_system(raw)[field]
+                nv = max(lo, min(hi, cur + delta))
+                self._push_undo(f"GSD {field}")
+                changed = format_ctrl.gsd_set_system(raw, **{field: nv})
+                if not changed:
+                    self.undo_stack.undo(self.song)
+                    return
+                self.song.ctrl_dirty["GSD"] = True
+                self.dirty = True
+                self._sync_ctrl_state()
+                self._ctrl_send_live_sysex(format_ctrl.gsd_dt1_for_system(raw, field))
+                self.status = f"GSD SYS {field}={nv}"
+            else:
+                mi = st["drum_map"] & 1
+                nn = 27 + st["row"]
+                field, _lbl, lo, hi = self._GSD_DRUM_COLS[st["col"]]
+                cur = format_ctrl.gsd_get_drum(raw, mi, nn)[field]
+                nv = max(lo, min(hi, cur + delta))
+                self._push_undo(f"GSD DRUM {nn}")
+                changed = format_ctrl.gsd_set_drum(raw, mi, nn, **{field: nv})
+                if not changed:
+                    self.undo_stack.undo(self.song)
+                    return
+                self.song.ctrl_dirty["GSD"] = True
+                self.dirty = True
+                self._ctrl_send_live_sysex(format_ctrl.gsd_dt1_for_drum(raw, mi, nn, field))
+                self.status = f"GSD DRUM M{mi + 1} N{nn} {field}={nv}"
+        else:
+            ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+            if tab == 0:
+                pi = st["row"]
+                field, _lbl, lo, hi = self._CM6_PART_COLS[st["col"]]
+                cur = format_ctrl.cm6_get_part(raw, pi, ck_sub)[field]
+                self._ctrl_apply_cm6_part(pi, **{field: max(lo, min(hi, cur + delta))})
+            elif tab == 1:
+                field, _lbl, lo, hi = self._CM6_SYS_FIELDS[st["row"]]
+                if field == "comment":
+                    return
+                cur = format_ctrl.cm6_get_system(raw, ck_sub)[field]
+                nv = max(lo, min(hi, cur + delta))
+                self._push_undo(f"CM6 {field}")
+                changed = format_ctrl.cm6_set_system(raw, ck_sub, **{field: nv})
+                if not changed:
+                    self.undo_stack.undo(self.song)
+                    return
+                self.song.ctrl_dirty["CM6"] = True
+                self.dirty = True
+                self._sync_ctrl_state()
+                self._ctrl_send_live_sysex(format_ctrl.cm6_dt1_for_system(raw, ck_sub))
+                self.status = f"CM6 SYS {field}={nv}"
+            elif tab == 2:
+                ki = st["row"]
+                field, _lbl, lo, hi = self._CM6_RHY_COLS[st["col"]]
+                cur = format_ctrl.cm6_get_rhythm(raw, ki, ck_sub)[field]
+                nv = max(lo, min(hi, cur + delta))
+                self._push_undo(f"CM6 RHY {ki}")
+                changed = format_ctrl.cm6_set_rhythm(raw, ki, ck_sub, **{field: nv})
+                if not changed:
+                    self.undo_stack.undo(self.song)
+                    return
+                self.song.ctrl_dirty["CM6"] = True
+                self.dirty = True
+                self._ctrl_send_live_sysex(format_ctrl.cm6_dt1_for_rhythm(raw, ki, ck_sub))
+                self.status = f"CM6 RHY N{24 + ki} {field}={nv}"
+            elif tab == 4 and ck_sub == "CM6":
+                pi = st["row"]
+                field, _lbl, lo, hi = self._CM6_PCM_COLS[st["col"]]
+                cur = format_ctrl.cm6_get_pcm_part(raw, pi)[field]
+                nv = max(lo, min(hi, cur + delta))
+                self._push_undo(f"CM6 PCM{pi + 1}")
+                changed = format_ctrl.cm6_set_pcm_part(raw, pi, **{field: nv})
+                if not changed:
+                    self.undo_stack.undo(self.song)
+                    return
+                self.song.ctrl_dirty["CM6"] = True
+                self.dirty = True
+                self.status = f"CM6 PCM{pi + 1} {field}={nv}"
+
+    def _ctrl_commit_value(self, inp, val):
+        st = self._ctrl
+        if st is None:
+            return
+        nv = max(inp["lo"], min(inp["hi"], int(val)))
+        cur = int(inp["cur"])
+        self._ctrl_adjust(nv - cur)
+
+    def _ctrl_commit_text(self, inp, text):
+        raw = self.song.ctrl_raw.get("CM6")
+        if raw is None:
+            return
+        ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+        if inp["target"] == "comment":
+            self._push_undo("CM6 comment")
+            format_ctrl.cm6_set_system(raw, ck_sub, comment=text)
+            self.song.ctrl_dirty["CM6"] = True
+            self.dirty = True
+            self.status = f"CM6 comment updated"
+        elif inp["target"] == "timbre_name":
+            mi = inp["mem_idx"]
+            self._push_undo(f"CM6 MEM {mi}")
+            nm = format_ctrl.cm6_set_timbre_name(raw, mi, text, ck_sub)
+            self.song.ctrl_dirty["CM6"] = True
+            self.dirty = True
+            self.status = f"CM6 MEM {mi} -> [{nm}]"
+
+    def _ctrl_enter(self):
+        st = self._ctrl
+        if st is None:
+            return
+        ck = st["kind"]
+        raw = self.song.ctrl_raw.get(ck)
+        if raw is None:
+            return
+        tab = st["tab"]
+        if ck == "GSD":
+            if tab == 0:
+                pi = st["row"]
+                field, lbl, lo, hi = self._GSD_PART_COLS[st["col"]]
+                p = format_ctrl.gsd_get_part(raw, pi)
+                if field == "program":
+                    self._open_inst_picker(
+                        "ctrl_gsd_prg", ch=format_ctrl.gsd_part_to_ch(pi),
+                        initial_prog=p["program"], track_idx=pi,
+                    )
+                    return
+                self._start_input("ctrl_val", buf=str(p[field]), label=f"GSD P{pi + 1} {lbl}",
+                                  lo=lo, hi=hi, cur=p[field])
+            elif tab == 1:
+                pi = st["part_idx"]
+                field, lbl, lo, hi = self._GSD_DETAIL_FIELDS[st["row"]]
+                val = format_ctrl.gsd_get_part(raw, pi)[field]
+                self._start_input("ctrl_val", buf=str(val), label=f"GSD P{pi + 1} {lbl}",
+                                  lo=lo, hi=hi, cur=val)
+            elif tab == 2:
+                field, lbl, lo, hi = self._GSD_SYS_FIELDS[st["row"]]
+                val = format_ctrl.gsd_get_system(raw)[field]
+                self._start_input("ctrl_val", buf=str(val), label=f"GSD {lbl}",
+                                  lo=lo, hi=hi, cur=val)
+            else:
+                mi = st["drum_map"] & 1
+                nn = 27 + st["row"]
+                field, lbl, lo, hi = self._GSD_DRUM_COLS[st["col"]]
+                val = format_ctrl.gsd_get_drum(raw, mi, nn)[field]
+                self._start_input("ctrl_val", buf=str(val), label=f"DRUM M{mi + 1} N{nn} {lbl}",
+                                  lo=lo, hi=hi, cur=val)
+        else:
+            ck_sub = format_ctrl.detect_cm6_kind(raw) or "CM6"
+            if tab == 0:
+                pi = st["row"]
+                field, lbl, lo, hi = self._CM6_PART_COLS[st["col"]]
+                p = format_ctrl.cm6_get_part(raw, pi, ck_sub)
+                if field == "num" and pi < 8 and p["grp"] in (0, 1):
+                    self._open_inst_picker(
+                        "ctrl_cm6_prg", ch=9 if pi == 8 else pi,
+                        initial_prog=p["program"] or 0, track_idx=pi,
+                    )
+                    return
+                self._start_input("ctrl_val", buf=str(p[field]), label=f"CM6 {p['label']} {lbl}",
+                                  lo=lo, hi=hi, cur=p[field])
+            elif tab == 1:
+                field, lbl, lo, hi = self._CM6_SYS_FIELDS[st["row"]]
+                sys_p = format_ctrl.cm6_get_system(raw, ck_sub)
+                if field == "comment":
+                    self._start_input("ctrl_text", buf=sys_p["comment"], label="CM6 COMMENT",
+                                      target="comment", max_len=64)
+                    return
+                val = sys_p[field]
+                self._start_input("ctrl_val", buf=str(val), label=f"CM6 {lbl}",
+                                  lo=lo, hi=hi, cur=val)
+            elif tab == 2:
+                ki = st["row"]
+                field, lbl, lo, hi = self._CM6_RHY_COLS[st["col"]]
+                val = format_ctrl.cm6_get_rhythm(raw, ki, ck_sub)[field]
+                self._start_input("ctrl_val", buf=str(val), label=f"CM6 RHY N{24 + ki} {lbl}",
+                                  lo=lo, hi=hi, cur=val)
+            elif tab == 3:
+                mi = st["row"]
+                nm = format_ctrl.cm6_get_timbre_name(raw, mi, ck_sub).strip()
+                self._start_input("ctrl_text", buf=nm, label=f"CM6 MEM {mi} NAME (10ch)",
+                                  target="timbre_name", mem_idx=mi, max_len=10)
+            elif tab == 4 and ck_sub == "CM6":
+                pi = st["row"]
+                field, lbl, lo, hi = self._CM6_PCM_COLS[st["col"]]
+                val = format_ctrl.cm6_get_pcm_part(raw, pi)[field]
+                self._start_input("ctrl_val", buf=str(val), label=f"CM6 PCM{pi + 1} {lbl}",
+                                  lo=lo, hi=hi, cur=val)
+
+    def _handle_ctrl_key(self, key):
+        st = self._ctrl
+        if st is None:
+            self.screen = "track"
+            return
+        ck = st["kind"]
+        n_tabs = 4 if ck == "GSD" else 5
+        if key == 27:
+            self.screen = "track"
+            self.status = f"Returned from {ck} editor"
+            return
+        if key == 9:
+            st["tab"] = (st["tab"] + 1) % n_tabs
+            st["row"] = 0
+            st["col"] = 0
+            return
+        if ord("1") <= key <= ord("0") + n_tabs:
+            st["tab"] = key - ord("1")
+            st["row"] = 0
+            st["col"] = 0
+            return
+        if key == curses.KEY_UP:
+            st["row"] = max(0, st["row"] - 1)
+            return
+        if key == curses.KEY_DOWN:
+            st["row"] += 1
+            return
+        if key == curses.KEY_LEFT:
+            st["col"] = max(0, st["col"] - 1)
+            return
+        if key == curses.KEY_RIGHT:
+            st["col"] += 1
+            return
+        if key == ord("["):
+            if ck == "GSD" and st["tab"] == 1:
+                st["part_idx"] = max(0, st["part_idx"] - 1)
+            elif ck == "GSD" and st["tab"] == 3:
+                st["drum_map"] = 0
+            return
+        if key == ord("]"):
+            if ck == "GSD" and st["tab"] == 1:
+                st["part_idx"] = min(15, st["part_idx"] + 1)
+            elif ck == "GSD" and st["tab"] == 3:
+                st["drum_map"] = 1
+            return
+        if key in (ord("+"), ord("=")):
+            self._ctrl_adjust(1)
+            return
+        if key in (ord("-"), ord("_")):
+            self._ctrl_adjust(-1)
+            return
+        if key == ord(">"):
+            self._ctrl_adjust(10)
+            return
+        if key == ord("<"):
+            self._ctrl_adjust(-10)
+            return
+        if key in (curses.KEY_ENTER, 10, 13):
+            self._ctrl_enter()
+            return
+        if key in (ord("n"), ord("N"), 32):
+            self._ctrl_audition()
+            return
+        if key in (ord("w"), ord("W")):
+            if ck in self.song.ctrl_paths:
+                try:
+                    res = format_ctrl.save_ctrl_file(self.song, ck)
+                    self.status = f"SAVED {ck}: {os.path.basename(res['path'])} ({res['size']}B)"
+                except (model.RcmError, OSError) as exc:
+                    self.status = f"CTRL SAVE FAILED: {exc}"
+            else:
+                self._open_file_browser("ctrl_save")
+            return
+        if key == curses.KEY_F6:
+            self._open_file_browser("ctrl_save")
+            return
+        if key in (ord("l"), ord("L")):
+            self._open_file_browser("ctrl_load")
+            return
+        if key in (ord("i"), ord("I")):
+            self._open_menu("confirm_ctrl_init")
+            return
+        if key in (ord("b"), ord("B")):
+            self._open_menu("confirm_ctrl_bake")
             return
 
     def _draw_track_screen(self, rows, cols):
@@ -3524,6 +4415,7 @@ class App:
             return
         self.edit_buf = ""
         self.sel_anchor = None
+        self._sync_ctrl_state(refresh_player=False)
         if not (self.player.state == "playing" and str(label).startswith("mixer")):
             self.player.refresh()
         elif self.player.state == "playing":
@@ -3540,6 +4432,7 @@ class App:
             return
         self.edit_buf = ""
         self.sel_anchor = None
+        self._sync_ctrl_state(refresh_player=False)
         if not (self.player.state == "playing" and str(label).startswith("mixer")):
             self.player.refresh()
         elif self.player.state == "playing":
@@ -3608,7 +4501,7 @@ class App:
             "aud_op": "AUD OP: d:DEL c:CLIP m:MIDI f:FIT g:AUTO x:COMP o:OFF l:LAT (Esc)",
             "aud_auto": "GAIN AUTO: 1:ADD-REG 2:SUNO-BOOST 3:SUNO-DUCK 4:CLR (Esc)",
             "aud_to_midi": "AUDIO->MIDI: 1:AUTO 2:BASIC-PITCH 3:MONO(YIN) 4:DRUMS 5:IMP-MID (Esc)",
-            "tables": "RCM TABLES: 1:RHYTHM-ASSIGN(1-32) 2:USER-SYSEX(0-7) (Esc)",
+            "tables": "RCM TABLES: 1:RHYTHM-ASSIGN 2:USER-SYSEX 3:GSD-EDIT 4:CM6-EDIT (Esc)",
             "ai_menu": (f"AI[{ai_assist.active_backend_label()}]: "
                         "1:ACC 2:REH 3:CNT 4:CST 5:EXP-PRM 6:IMP-JSON"),
             "ai_busy": f"AI busy ({int(time.monotonic() - self._ai_started)}s): c:CANCEL (Esc:keep waiting)",
@@ -3616,6 +4509,14 @@ class App:
             "confirm_quit": "Unsaved changes! Quit anyway? (y/N)",
             "confirm_load": "Unsaved changes! Load another file? (y/N)",
             "confirm_new": "Unsaved changes! Create new blank song? (y/N)",
+            "confirm_ctrl_init": (
+                f"Reset {self._ctrl['kind']} to factory Init template? (y/N)"
+                if self._ctrl is not None else "Reset control file? (y/N)"
+            ),
+            "confirm_ctrl_bake": (
+                f"Bake {self._ctrl['kind']} to Track (DT1 SysEx + PC/CC & detach)? (y/N)"
+                if self._ctrl is not None else "Bake control file to track? (y/N)"
+            ),
             "confirm_fit_tempo": self._fit_confirm_prompt(),
         }
         self.status = prompts.get(kind, "")
@@ -3654,6 +4555,44 @@ class App:
                 self._load_new_song(model.new_song(), "NEW SONG created")
             else:
                 self.status = "New song cancelled"
+            return
+        if menu == "confirm_ctrl_init":
+            if self._ctrl is not None and key in (ord("y"), ord("Y")):
+                ck = self._ctrl["kind"]
+                self._push_undo(f"init {ck}")
+                self.song.ctrl_raw[ck] = (
+                    format_ctrl.new_cm6_bytes() if ck == "CM6" else format_ctrl.new_gsd_bytes()
+                )
+                self.song.ctrl_dirty[ck] = True
+                self._sync_ctrl_state()
+                self.dirty = True
+                self.status = f"{ck} reset to factory Init template"
+            else:
+                self.status = "CTRL INIT cancelled"
+            return
+        if menu == "confirm_ctrl_bake":
+            if self._ctrl is not None and key in (ord("y"), ord("Y")):
+                ck = self._ctrl["kind"]
+                self._push_undo(f"bake {ck}")
+                try:
+                    res = format_ctrl.bake_ctrl_to_song(
+                        self.song, ck, track_idx=self.track_idx,
+                        include_pc_cc=True, detach_ctrl=True,
+                    )
+                except model.RcmError as exc:
+                    self.undo_stack.undo(self.song)
+                    self.status = f"BAKE FAILED: {exc}"
+                    return
+                self._sync_ctrl_state()
+                self.dirty = True
+                self.screen = "track"
+                self._ctrl = None
+                self.status = (
+                    f"BAKED {ck} -> TRK{res['track']}: "
+                    f"{res['sysex_count']} SysEx, {res['cc_pc_count']} PC/CC (detached)"
+                )
+            else:
+                self.status = "CTRL BAKE cancelled"
             return
         if menu == "confirm_fit_tempo":
             pend = self._fit_pending
@@ -4048,6 +4987,10 @@ class App:
                 self._start_input("rhythm_tbl")
             elif c == "2":
                 self._start_input("sysex_tbl")
+            elif c == "3":
+                self._open_ctrl_editor("GSD")
+            elif c == "4":
+                self._open_ctrl_editor("CM6")
             else:
                 self.status = "TABLES cancelled"
             return
@@ -4195,6 +5138,10 @@ class App:
             who = "MASTER" if mk == "master" else (f"A{mi + 1}" if mk == "audio" else f"TRK{mi + 1}")
             hint = " (L/R/C/-1..1)" if mf == "PAN" else (" (0-127,empty=song)" if mf in ("REV", "CHO") else "")
             return f"MIX {who} {mf}{hint}: {buf}_ (Enter/Esc)"
+        if kind == "ctrl_val":
+            return f"{inp['label']} ({inp['lo']}..{inp['hi']}): {buf}_ (Enter/Esc)"
+        if kind == "ctrl_text":
+            return f"{inp['label']}: {buf}_ (Enter/Esc)"
         return buf
 
     def _handle_input_key(self, key):
@@ -4226,8 +5173,9 @@ class App:
                 elif kind in ("load", "save_as", "rhythm_tbl", "sysex_tbl",
                               "ai_prompt", "ai_import", "sec_suno",
                               "sec_mark", "sec_set", "aud_auto_reg",
-                              "aud_comp", "trk_comp", "jump"):
-                    if len(inp["buf"]) < 240:
+                              "aud_comp", "trk_comp", "jump", "ctrl_text"):
+                    max_l = inp.get("max_len", 240) if kind == "ctrl_text" else 240
+                    if len(inp["buf"]) < max_l:
                         inp["buf"] += c
                 elif is_ascii:
                     if kind in ("override", "bend_ovr"):
@@ -4545,6 +5493,17 @@ class App:
             }
             self.dirty = True
             self.status = f"RHYTHM #{idx + 1}: {parts[1]} note={note} gt={gate}"
+            return
+        if kind == "ctrl_val":
+            try:
+                v = int(buf.strip())
+            except ValueError:
+                self.status = f"{inp['label']}: invalid number {buf!r}"
+                return
+            self._ctrl_commit_value(inp, v)
+            return
+        if kind == "ctrl_text":
+            self._ctrl_commit_text(inp, buf)
             return
         if kind == "sysex_tbl":
             if "," not in buf or "|" not in buf:
@@ -5112,7 +6071,18 @@ class App:
         except Exception as exc:
             self.status = f"EXPORT FAILED: {exc}"
             return
-        self.dirty = False
+        saved_ctrls = []
+        if lower.endswith((".rcp", ".r36", ".g36")):
+            for ck, cdirty in list(self.song.ctrl_dirty.items()):
+                if cdirty and ck in self.song.ctrl_paths:
+                    try:
+                        format_ctrl.save_ctrl_file(self.song, ck)
+                        saved_ctrls.append(ck)
+                    except (model.RcmError, OSError) as exc:
+                        msg += f" [CTRL {ck} SAVE ERR: {exc}]"
+        if saved_ctrls:
+            msg += f" (+{','.join(saved_ctrls)})"
+        self.dirty = any(self.song.ctrl_dirty.values())
         self.status = msg
 
     # -- edit-screen helpers ----------------------------------------------
@@ -5486,6 +6456,10 @@ class App:
 
         if self.screen == "mixer":
             self._handle_mixer_key(key)
+            return
+
+        if self.screen == "ctrl_edit":
+            self._handle_ctrl_key(key)
             return
 
         if self.screen == "track":
