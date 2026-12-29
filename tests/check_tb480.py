@@ -43,19 +43,25 @@ def check_defaults_and_upscale():
     assert model.field_limit(song) == 0xFFFF
     assert model.nominal_measure_ticks(song) == 1920
 
-    # Check bundled TB48 RCP/G36 files upscale losslessly x10
+    # Check TB48 RCP/G36 files upscale losslessly x10 (synthetic always + corpus when present)
+    import tempfile
+    import _fixtures  # noqa: E402
+
     rcp48 = sorted(glob.glob(os.path.join(REF_DIR, "*.RCP")))[:5]
-    assert rcp48, "bundled corpus missing"
-    for fp in rcp48:
-        s_raw = format_rcp.load_file(os.fsencode(fp), normalize_tb=False)
-        s_480 = format_rcp.load_file(os.fsencode(fp), normalize_tb=True)
-        assert s_480.time_base == 480 and s_480.source_time_base == s_raw.time_base
-        e_raw = model.expand_song(s_raw)
-        e_480 = model.expand_song(s_480)
-        factor = 480 // s_raw.time_base
-        assert e_480.note_on_count == e_raw.note_on_count, os.path.basename(fp)
-        assert e_480.total_ticks == e_raw.total_ticks * factor, os.path.basename(fp)
-    print(f"[PASS] TB480 defaults & lossless upscale ({len(rcp48)} corpus files)")
+    with tempfile.TemporaryDirectory() as td:
+        syn48, _ = _fixtures.make_synthetic_gs_song(td, stem="SYN48", tb=48)
+        targets = rcp48 if rcp48 else [syn48]
+        for fp in targets:
+            s_raw = format_rcp.load_file(os.fsencode(fp), normalize_tb=False)
+            s_480 = format_rcp.load_file(os.fsencode(fp), normalize_tb=True)
+            assert s_480.time_base == 480 and s_480.source_time_base == s_raw.time_base
+            e_raw = model.expand_song(s_raw)
+            e_480 = model.expand_song(s_480)
+            factor = 480 // s_raw.time_base
+            assert e_480.note_on_count == e_raw.note_on_count, os.path.basename(fp)
+            assert e_480.total_ticks == e_raw.total_ticks * factor, os.path.basename(fp)
+    label = f"{len(rcp48)} corpus files" if rcp48 else "synthetic TB48 fixture; corpus absent"
+    print(f"[PASS] TB480 defaults & lossless upscale ({label})")
 
 
 def check_non_divisor_smf(tmp):

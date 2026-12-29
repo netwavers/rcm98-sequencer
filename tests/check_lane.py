@@ -5,12 +5,16 @@
 4-4 (regressions live in the other check files)"""
 import glob
 import os
+import os
 import sys
 
 sys.path.insert(0, ".")
 from rcm98 import format_rcp, lane, model
 
 HEAVEN = b"/home/hatch/workspace/smu-log/ish_contents/9010/HEAVEN/heaven.rcp"
+if not os.path.isfile(HEAVEN):
+    print(f"[SKIP] external corpus file not found: {HEAVEN.decode(errors='replace')}")
+    sys.exit(0)
 song = format_rcp.load_file(HEAVEN)
 
 # --- 4-1: series extraction -------------------------------------------

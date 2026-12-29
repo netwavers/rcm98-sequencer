@@ -227,6 +227,9 @@ def check_d():
 
 
 def main():
+    if not os.path.isfile(TARGET):
+        print(f"[SKIP] external corpus file not found: {TARGET}")
+        return 0
     with tempfile.TemporaryDirectory() as tmp:
         check_a()
         check_b(tmp)

@@ -40,6 +40,9 @@ def main():
             files.extend(glob.glob(os.path.join(d, "*.rcp")))
             files.extend(glob.glob(os.path.join(d, "*.G36")))
     seen = set()
+    if not files:
+        print(f"[SKIP] no corpus files found in {raw_dirs}")
+        return 0
     for path in sorted(files):
         name = os.path.basename(path)
         if name.lower() in seen:

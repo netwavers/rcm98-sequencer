@@ -66,6 +66,9 @@ def aggregate_mid(path_b: bytes):
 
 
 def main():
+    if not os.path.isdir(RCP_ROOT) or not os.path.isdir(MID_ROOT):
+        print(f"[SKIP] external corpus dirs not found: {RCP_ROOT} / {MID_ROOT}")
+        return 0
     rcps = collect(os.fsencode(RCP_ROOT), b".rcp")
     mids = collect(os.fsencode(MID_ROOT), b".mid")
     print(f"RCP files: {len(rcps)}   MID files: {len(mids)}")

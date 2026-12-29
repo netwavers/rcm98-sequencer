@@ -40,6 +40,9 @@ class RecBackend:
 
 
 def main():
+    if not os.path.isfile(TARGET):
+        print(f"[SKIP] external corpus file not found: {TARGET}")
+        return 0
     song = format_rcp.load_file(os.fsencode(TARGET))
     be = RecBackend()
     player = Player(song, be, gm_translate=True)

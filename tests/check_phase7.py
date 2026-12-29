@@ -144,13 +144,28 @@ def check_7c(tmp):
 
 
 def check_tui_e2e():
-    assert os.path.exists(GRAD94), f"missing bundled fixture: {GRAD94}"
+    import _fixtures  # noqa: E402
+
+    tmp_ctx = None
+    if os.path.exists(GRAD94):
+        song_path = GRAD94
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory()
+        song_path, _ = _fixtures.make_synthetic_gs_song(tmp_ctx.name, stem="P7_SYN_GS")
+    try:
+        _check_tui_e2e_impl(song_path)
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+def _check_tui_e2e_impl(song_path):
     pid, fd = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.chdir(PROJECT)
         exe = os.path.join(PROJECT, ".venv/bin/python")
-        os.execv(exe, [exe, "main.py", GRAD94])
+        os.execv(exe, [exe, "main.py", song_path])
 
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 80, 0, 0))
     screen = pyte.Screen(80, 25)

@@ -58,13 +58,19 @@ def check_key_detection():
     # Too few notes -> None
     assert theory.detect_key([(60, 1.0), (64, 1.0)]) is None
 
-    # Real RCP song (GRAD94 is in F major)
-    song = format_rcp.load_file(os.fsencode(GRAD94))
+    # Real RCP song (GRAD94 is in F major) or synthetic F-major fallback
+    import tempfile
+    import _fixtures  # noqa: E402
+
+    with tempfile.TemporaryDirectory() as td:
+        src = GRAD94 if os.path.isfile(GRAD94) else _fixtures.make_synthetic_gs_song(td)[0]
+        song = format_rcp.load_file(os.fsencode(src))
     res = theory.detect_song_key(song)
     assert res is not None
     detected, score = res
     assert detected in ("F", "Dm") and score > 0.5, res
-    print(f"2) Krumhansl-Schmuckler key detection: PASS (GRAD94 -> {detected}, r={score:.2f})")
+    tag = "GRAD94" if os.path.isfile(GRAD94) else "SYNTH_GS"
+    print(f"2) Krumhansl-Schmuckler key detection: PASS ({tag} -> {detected}, r={score:.2f})")
 
 
 def check_compact():
@@ -80,12 +86,30 @@ def check_compact():
 
 
 def check_tui():
+    import tempfile
+    import _fixtures  # noqa: E402
+
+    tmp_ctx = None
+    is_real = os.path.isfile(GRAD94)
+    if is_real:
+        song_path = GRAD94
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory()
+        song_path, _ = _fixtures.make_synthetic_gs_song(tmp_ctx.name, stem="SYN_TH")
+    try:
+        _check_tui_impl(song_path, jump_meas=(b"5\r" if is_real else b"2\r"))
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+def _check_tui_impl(song_path, jump_meas=b"5\r"):
     pid, fd = pty.fork()
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.chdir(PROJECT)
         exe = os.path.join(PROJECT, ".venv/bin/python")
-        os.execv(exe, [exe, "main.py", GRAD94])
+        os.execv(exe, [exe, "main.py", song_path])
 
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 80, 0, 0))
     screen = pyte.Screen(80, 25)
@@ -121,7 +145,7 @@ def check_tui():
     send(b"\x1b[B", 0.2)   # Down -> TRK 2 (Fretless Bass)
     send(b"\r", 0.2)       # Enter edit screen
     send(b"j", 0.2)
-    send(b"5\r", 0.3)      # Measure 5
+    send(jump_meas, 0.3)
     # Scan a few measures for Bb (or Eb)
     found_flat = False
     for _ in range(10):

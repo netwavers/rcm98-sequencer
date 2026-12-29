@@ -1,12 +1,16 @@
 """Phase 3a rhythm map checks: matrix bucketing must preserve every
 hit, names come from the song's assign table (or the GM drum map in
 translation mode), and off-grid hits are counted, never moved."""
+import os
 import sys
 
 sys.path.insert(0, ".")
 from rcm98 import format_rcp, rhythm
 
 HEAVEN = b"/home/hatch/workspace/smu-log/ish_contents/9010/HEAVEN/heaven.rcp"
+if not os.path.isfile(HEAVEN):
+    print(f"[SKIP] external corpus file not found: {HEAVEN.decode(errors='replace')}")
+    sys.exit(0)
 
 song = format_rcp.load_file(HEAVEN)
 tr = song.tracks[9]  # TRK10 "Drums", CH10

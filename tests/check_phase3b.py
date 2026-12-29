@@ -14,6 +14,9 @@ import mido
 from rcm98 import format_rcp, format_smf_export, model, rhythm
 
 HEAVEN = b"/home/hatch/workspace/smu-log/ish_contents/9010/HEAVEN/heaven.rcp"
+if not os.path.isfile(HEAVEN):
+    print(f"[SKIP] external corpus file not found: {HEAVEN.decode(errors='replace')}")
+    sys.exit(0)
 TMP = "/tmp/p3b"
 os.makedirs(TMP, exist_ok=True)
 

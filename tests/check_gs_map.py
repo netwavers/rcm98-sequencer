@@ -55,9 +55,12 @@ def play(song, seconds=3.0):
 
 
 def main():
+    grad_p = os.path.join(CORPUS, "GRAD94.RCP")
+    if not os.path.isfile(grad_p):
+        print(f"[SKIP] external corpus not found: {CORPUS}")
+        return 0
     # --- GS-1: GRAD94 GSD tone injection -------------------------------
-    song = format_rcp.load_file(os.fsencode(
-        os.path.join(CORPUS, "GRAD94.RCP")))
+    song = format_rcp.load_file(os.fsencode(grad_p))
     assert song.gsd_part_tones, "GSD part tones not parsed"
     assert song.gsd_part_tones[1] == 35 and song.gsd_part_tones[2] == 22
     assert song.gsd_part_tones[13] == 87 and song.gsd_part_tones[9] == 0

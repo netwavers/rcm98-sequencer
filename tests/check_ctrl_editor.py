@@ -37,8 +37,9 @@ from rcm98 import (  # noqa: E402
     player as player_mod,
 )
 from rcm98.controller import SessionController  # noqa: E402
+import _fixtures  # noqa: E402
 
-CORPUS = os.path.join(ROOT, "tests", "refs_corpus2")
+CORPUS = _fixtures.CORPUS_DIR
 
 
 def _verify_roland_checksum(sx: bytes) -> bool:
@@ -50,58 +51,76 @@ def _verify_roland_checksum(sx: bytes) -> bool:
 
 
 def test_1_corpus_roundtrip_and_grad95():
+    # Always run synthetic lossless round-trip + 2670B truncated-GSD rescue
+    with tempfile.TemporaryDirectory() as td:
+        gs_path, gsd_path = _fixtures.make_synthetic_gs_song(td)
+        cm_path, cm6_path = _fixtures.make_synthetic_cm6_song(td)
+
+        orig_gsd = open(gsd_path, "rb").read()
+        s_g = model.new_song()
+        assert format_ctrl.load_ctrl_file(s_g, gsd_path)["kind"] == "GSD"
+        out_g = os.path.join(td, "rt.gsd")
+        format_ctrl.save_ctrl_file(s_g, "GSD", out_g)
+        assert open(out_g, "rb").read() == orig_gsd, "non-lossless synthetic GSD round-trip"
+
+        # Single-byte non-destructive edit on GSD
+        buf = bytearray(orig_gsd)
+        assert format_ctrl.gsd_set_part(buf, 0, volume=77) == ["volume"]
+        diffs = [i for i in range(len(orig_gsd)) if buf[i] != orig_gsd[i]]
+        assert diffs == [0x0036 + 0x19], f"unexpected GSD byte diffs: {diffs}"
+
+        # 2670-byte truncated GSD rescue (same layout as GRAD95.GSD)
+        trunc_gsd = os.path.join(td, "SYNTH_GS.GSD")
+        with open(trunc_gsd, "wb") as fh:
+            fh.write(orig_gsd[:2670])
+        s_trunc = format_rcp.load_file(gs_path)
+        assert "GSD" in s_trunc.ctrl_raw and len(s_trunc.ctrl_raw["GSD"]) == 2670
+        assert s_trunc.gsd_part_params
+
+        orig_cm6 = open(cm6_path, "rb").read()
+        s_c = model.new_song()
+        assert format_ctrl.load_ctrl_file(s_c, cm6_path)["kind"] == "CM6"
+        out_c = os.path.join(td, "rt.cm6")
+        format_ctrl.save_ctrl_file(s_c, "CM6", out_c)
+        assert open(out_c, "rb").read() == orig_cm6, "non-lossless synthetic CM6 round-trip"
+
+        cbuf = bytearray(orig_cm6)
+        assert format_ctrl.cm6_set_part(cbuf, 0, level=55) == ["level"]
+        cdiffs = [i for i in range(len(orig_cm6)) if cbuf[i] != orig_cm6[i]]
+        assert cdiffs == [0x00A0 + 8], f"unexpected CM6 byte diffs: {cdiffs}"
+
+    # When local corpus is present, also verify every real GSD/CM6 file + GRAD95.RCP
     gsd_files = sorted(glob.glob(os.path.join(CORPUS, "*.GSD")))
     cm6_files = sorted(glob.glob(os.path.join(CORPUS, "*.CM6")))
-    assert gsd_files and cm6_files, "corpus GSD/CM6 fixtures missing"
+    if gsd_files and cm6_files:
+        for path in gsd_files:
+            orig = open(path, "rb").read()
+            assert format_ctrl.is_valid_gsd(orig), f"should validate {os.path.basename(path)}"
+            song = model.new_song()
+            assert format_ctrl.load_ctrl_file(song, path)["kind"] == "GSD"
+            with tempfile.TemporaryDirectory() as td:
+                out = os.path.join(td, os.path.basename(path))
+                format_ctrl.save_ctrl_file(song, "GSD", out)
+                assert open(out, "rb").read() == orig, f"non-lossless GSD round-trip: {os.path.basename(path)}"
 
-    for path in gsd_files:
-        orig = open(path, "rb").read()
-        assert format_ctrl.is_valid_gsd(orig), f"should validate {os.path.basename(path)}"
-        song = model.new_song()
-        res = format_ctrl.load_ctrl_file(song, path)
-        assert res["kind"] == "GSD"
-        with tempfile.TemporaryDirectory() as td:
-            out = os.path.join(td, os.path.basename(path))
-            format_ctrl.save_ctrl_file(song, "GSD", out)
-            saved = open(out, "rb").read()
-        assert saved == orig, f"non-lossless GSD round-trip: {os.path.basename(path)}"
+        g95_rcp = _fixtures.corpus_path("GRAD95.RCP")
+        if g95_rcp:
+            s95 = format_rcp.load_file(g95_rcp)
+            assert "GSD" in s95.ctrl_raw and len(s95.ctrl_raw["GSD"]) == 2670
+            assert s95.gsd_part_params
 
-    # Specifically verify GRAD95.GSD (2670B) is rescued via load_file too.
-    g95_rcp = os.path.join(CORPUS, "GRAD95.RCP")
-    s95 = format_rcp.load_file(g95_rcp)
-    assert "GSD" in s95.ctrl_raw, "GRAD95.GSD (2670B) should be loaded into ctrl_raw"
-    assert len(s95.ctrl_raw["GSD"]) == 2670
-    assert s95.gsd_part_params, "GRAD95.GSD should populate gsd_part_params"
-
-    # Non-destructive single-byte edit check on GSD
-    orig_g94 = open(os.path.join(CORPUS, "GRAD94.GSD"), "rb").read()
-    buf = bytearray(orig_g94)
-    changed = format_ctrl.gsd_set_part(buf, 0, volume=77)
-    assert changed == ["volume"]
-    diffs = [i for i in range(len(orig_g94)) if buf[i] != orig_g94[i]]
-    assert diffs == [0x0036 + 0x19], f"unexpected GSD byte diffs: {diffs}"
-
-    for path in cm6_files:
-        orig = open(path, "rb").read()
-        assert format_ctrl.detect_cm6_kind(orig) == "CM6"
-        song = model.new_song()
-        res = format_ctrl.load_ctrl_file(song, path)
-        assert res["kind"] == "CM6"
-        with tempfile.TemporaryDirectory() as td:
-            out = os.path.join(td, os.path.basename(path))
-            format_ctrl.save_ctrl_file(song, "CM6", out)
-            saved = open(out, "rb").read()
-        assert saved == orig, f"non-lossless CM6 round-trip: {os.path.basename(path)}"
-
-    # Non-destructive edit check on CM6 (timbre partials untouched)
-    orig_palm = open(os.path.join(CORPUS, "PALM.CM6"), "rb").read()
-    cbuf = bytearray(orig_palm)
-    cchg = format_ctrl.cm6_set_part(cbuf, 0, level=55)
-    assert cchg == ["level"]
-    cdiffs = [i for i in range(len(orig_palm)) if cbuf[i] != orig_palm[i]]
-    assert cdiffs == [0x00A0 + 8], f"unexpected CM6 byte diffs: {cdiffs}"
-
-    print(f"[PASS] 1) Corpus lossless round-trip ({len(gsd_files)} GSD incl. 2670B GRAD95, {len(cm6_files)} CM6)")
+        for path in cm6_files:
+            orig = open(path, "rb").read()
+            assert format_ctrl.detect_cm6_kind(orig) == "CM6"
+            song = model.new_song()
+            assert format_ctrl.load_ctrl_file(song, path)["kind"] == "CM6"
+            with tempfile.TemporaryDirectory() as td:
+                out = os.path.join(td, os.path.basename(path))
+                format_ctrl.save_ctrl_file(song, "CM6", out)
+                assert open(out, "rb").read() == orig, f"non-lossless CM6 round-trip: {os.path.basename(path)}"
+        print(f"[PASS] 1) Lossless round-trip (synthetic + {len(gsd_files)} GSD incl. 2670B GRAD95, {len(cm6_files)} CM6)")
+    else:
+        print("[PASS] 1) Lossless round-trip (synthetic GSD incl. 2670B rescue, CM6; corpus absent)")
 
 
 def test_2_templates_and_accessors():
@@ -181,38 +200,48 @@ def test_2_templates_and_accessors():
 
 
 def test_3_song_sync_timeline_and_undo():
-    song = format_rcp.load_file(os.path.join(CORPUS, "GRAD94.RCP"))
+    g94 = _fixtures.corpus_path("GRAD94.RCP")
+    with tempfile.TemporaryDirectory() as td:
+        src = g94 if g94 else _fixtures.make_synthetic_gs_song(td)[0]
+        song = format_rcp.load_file(src)
     undo = model.UndoStack()
-    orig_prog = song.gsd_part_params[0]["program"]
-    orig_vol = song.gsd_part_params[0]["volume"]
+    # Edit part 2 (index 1 -> ch=1, present on Track 2 in both GRAD94 and SYNTH_GS)
+    orig_prog = song.gsd_part_params[1]["program"]
+    orig_vol = song.gsd_part_params[1]["volume"]
 
-    undo.push(song, "edit GSD P1")
-    format_ctrl.gsd_set_part(song.ctrl_raw["GSD"], 0, program=48, volume=73)
+    undo.push(song, "edit GSD P2")
+    format_ctrl.gsd_set_part(song.ctrl_raw["GSD"], 1, program=48, volume=73)
     format_ctrl.sync_ctrl_to_song(song)
-    assert song.gsd_part_params[0]["program"] == 48
-    assert song.gsd_part_params[0]["volume"] == 73
+    assert song.gsd_part_params[1]["program"] == 48
+    assert song.gsd_part_params[1]["volume"] == 73
 
     exp = model.expand_song(song, include_muted=True)
     tl = mixer_mod.compile_midi_timeline(song, exp, sample_rate=44100, gm_translate=True)
     pcs = {(orig_ch, p[1]) for _f, _s, _t, _v, orig_ch, k, p in tl.events if k == "midi" and p[0] == 0xC0}
     cc7s = {(orig_ch, p[2]) for _f, _s, _t, _v, orig_ch, k, p in tl.events if k == "midi" and p[0] == 0xB0 and p[1] == 7}
-    assert (0, 48) in pcs, f"expected CH1 program 48 in timeline, got {pcs}"
-    assert (0, 73) in cc7s, f"expected CH1 CC7=73 in timeline, got {cc7s}"
+    assert (1, 48) in pcs, f"expected CH2 program 48 in timeline, got {pcs}"
+    assert (1, 73) in cc7s, f"expected CH2 CC7=73 in timeline, got {cc7s}"
 
-    assert undo.undo(song) == "edit GSD P1"
-    assert song.gsd_part_params[0]["program"] == orig_prog
-    assert song.gsd_part_params[0]["volume"] == orig_vol
+    assert undo.undo(song) == "edit GSD P2"
+    assert song.gsd_part_params[1]["program"] == orig_prog
+    assert song.gsd_part_params[1]["volume"] == orig_vol
 
-    assert undo.redo(song) == "edit GSD P1"
-    assert song.gsd_part_params[0]["program"] == 48
-    assert song.gsd_part_params[0]["volume"] == 73
+    assert undo.redo(song) == "edit GSD P2"
+    assert song.gsd_part_params[1]["program"] == 48
+    assert song.gsd_part_params[1]["volume"] == 73
 
     print("[PASS] 3) Song sync, mixer timeline propagation, and Undo/Redo")
 
 
 def test_4_bake_to_track_and_g36_roundtrip():
-    # GSD bake
-    song = format_rcp.load_file(os.path.join(CORPUS, "GRAD94.RCP"))
+    g94 = _fixtures.corpus_path("GRAD94.RCP")
+    palm_p = _fixtures.corpus_path("PALM-CM.RCP")
+    with tempfile.TemporaryDirectory() as td_src:
+        gs_src = g94 if g94 else _fixtures.make_synthetic_gs_song(td_src)[0]
+        cm_src = palm_p if palm_p else _fixtures.make_synthetic_cm6_song(td_src)[0]
+        # GSD bake
+        song = format_rcp.load_file(gs_src)
+        palm = format_rcp.load_file(cm_src)
     orig_st = [model.measure_ticks(t.measures[0]) for t in song.tracks if t.measures]
     pre_exp = model.expand_song(song, include_muted=True)
     pre_gs_count = sum(1 for _t, e in pre_exp.events if e[0] == "sysex" and e[1][:4] == b"\xF0\x41\x10\x42")
@@ -252,7 +281,6 @@ def test_4_bake_to_track_and_g36_roundtrip():
     assert "GSD" in song.ctrl_raw and "GSD" in song.ctrl_names and song.gsd_part_params
 
     # CM6 bake
-    palm = format_rcp.load_file(os.path.join(CORPUS, "PALM-CM.RCP"))
     palm_orig_st = [model.measure_ticks(t.measures[0]) for t in palm.tracks if t.measures]
     p_pre_exp = model.expand_song(palm, include_muted=True)
     p_pre_mt = sum(1 for _t, e in p_pre_exp.events if e[0] == "sysex" and e[1][:4] == b"\xF0\x41\x10\x16")
@@ -399,8 +427,13 @@ def test_6_tui_pty_e2e():
                 proc.kill()
                 proc.wait()
 
-    _run_session(os.path.join(CORPUS, "GRAD94.RCP"), b"3", [b"2", b"3", b"4"], test_bake=True)
-    _run_session(os.path.join(CORPUS, "PALM-CM.RCP"), b"4", [b"2", b"3", b"4", b"5"], test_bake=False)
+    g94 = _fixtures.corpus_path("GRAD94.RCP")
+    palm_p = _fixtures.corpus_path("PALM-CM.RCP")
+    with tempfile.TemporaryDirectory() as td:
+        gs_src = g94 if g94 else _fixtures.make_synthetic_gs_song(td)[0]
+        cm_src = palm_p if palm_p else _fixtures.make_synthetic_cm6_song(td)[0]
+        _run_session(gs_src, b"3", [b"2", b"3", b"4"], test_bake=True)
+        _run_session(cm_src, b"4", [b"2", b"3", b"4", b"5"], test_bake=False)
     print("[PASS] 6) 80x25 TUI PTY E2E (GSD tabs 1-4 + InstPicker + Bake + Undo, CM6 tabs 1-5)")
 
 
