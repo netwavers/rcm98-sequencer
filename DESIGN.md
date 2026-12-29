@@ -695,3 +695,38 @@ Suno でステム分離したトラックの同期再生・A/B 比較・MIDI 変
   - TUI では Audio 編集画面の `C` キーおよびトラック画面 `D`→`m` から非同期実行・Undo 対応取り込み。
 - **検証**：`tests/check_audio_to_midi.py`（内蔵 `mono`/`drums`、`basic-pitch` ポリフォニック変換、
   異 `time_base` `.mid` インポート、`SessionController` + Undo/Redo）。
+
+---
+
+## 27. シンセプラグイン＆音声リターン型 3 バンド EQ ミキサー（2026-12-28 実装）
+
+- **内部解像度 TB480 ＆ 小数テンポ**：`INTERNAL_TIME_BASE = 480` へ統一し、読込時に `rescale_song_time_base()` で無 drift リスケール。小数 BPM 保持および `fit_tempo` / コード解析 / セクションマーカー / 2 テイクコンピングを統合。
+- **シンセプラグイン機構（`rcm98/synth_plugin.py`, `plugins/fluidsynth/`）**：
+  - `manifest`（`plugin.json`）＋サブプロセス分離、`realtime` / `offline` 能力宣言（`gm` / `gs` / `mt32` / `bank_select` / `sysex_passthrough` / `bend_range_default` / `latency_ms` / `audio_return`）。
+  - 既定プリセット：`FluidR3 GM`、`GeneralUser GS`、`TimGM6mb`（`F9` ピッカーおよびサイドカー `sidecar_extras["synth"]` 永続化）。
+- **音声リターン型ミキサー＆ 3 バンド EQ（`rcm98/mixer.py`, `rcm98/_mixer_dsp.c`）**：
+  - 単一 `libfluidsynth.so.3` インスタンスからトラック別 Dry と独立 Reverb/Chorus を分離取得し、`200Hz / 1kHz (Q=0.707) / 4kHz` の DF2T バイカッド EQ（C カーネル高速化＋Python フォールバック）を適用。
+  - リアルタイム再生とオフラインレンダリングで同一のコンパイル済みタイムラインと DSP を共有し、完全一致（`corr=0.99999999`）を実現。
+  - 80×25 ミキサー画面（`F`/`Tab`、`VOL`/`PAN`/`LOW`/`MID`/`HI`/`REV`/`CHO`、固定 `MASTER` 行、停止中 `FADER` / 再生中 `METER`）。
+  - **MCP 統合**：`mixer_op`（`list`/`set`/`batch_set`/`reset`、計 23 ツール＋3 リソース）を追加。
+- **GSD / CM6 パートパラメータ再生反映 & 統一 PRG 表示**：
+  - `parse_gsd_part_params` / `parse_cm6_part_params` で抽出した音色・バンク・音量・パン・リバーブ・コーラス・ベンド幅を `mixer.py` / `render.py` / `audio_engine.py` へ反映し、FX Reset 再アサートとライブ CC91/CC93 ガードを導入。
+  - `GM` / `MT-32` / `MT-32->GM` / `DRUM` 統一インストリストピッカー（`O`）をトラック画面・編集画面に統合。
+- **検証**：`tests/check_synth_plugin.py`、`tests/check_mixer.py`、`tests/check_tb480.py`、`tests/check_float_tempo.py`、`tests/check_chords.py`、`tests/check_tempo_fit.py`、`tests/check_cleanup_and_ab.py`。
+
+---
+
+## 28. 非破壊 GSD / CM6 コントロールファイルエディタ & Bake-to-Track（2026-12-29 実装）
+
+- **データモデル（`rcm98/model.py`, `rcm98/format_rcp.py`）**：
+  - `Song` に `ctrl_raw`（`bytearray`）/ `ctrl_paths` / `ctrl_dirty` を追加し、`UndoStack` で `ctrl_*`・`gsd_part_*`・`cm6_part_params` を完全スナップショット・復元。
+  - GSD 最小サイズ判定を `0x0A71` → `0x0A6A` に緩和し、末尾パディング 3B 欠けの `GRAD95.GSD`（2670B）を救済。
+- **コアモジュール（`rcm98/format_ctrl.py`）**：
+  - 構造体からの再シリアライズではなく生バイト列オーバーレイ編集とし、未編集の予約バイトや CM6 ユーザー音色 4 パーシャルを 100% バイナリ互換で往復保存。
+  - ファクトリ Init テンプレート：`new_gsd_bytes()`（2673B、`HAPPY.GSD` 由来の SC-55 工場出荷ドラムマップ 328B 内蔵）と `new_cm6_bytes()`（22601B、CM-64 構成）。
+  - GSD（System/FX、16 パート基本・詳細、Voice Reserve、Drum Map 1/2）および CM6/MTD（LA System/Comment、9 パート、Rhythm 64+21 鍵、Timbre Memory 64 スロット名、CM-32P PCM 6 パート）のアクセサと個別 Roland DT1 SysEx 生成関数。
+  - **Bake-to-Track (`bake_ctrl_to_song`)**：Init テンプレートとの差分のみの個別 Roland DT1 SysEx（`TR_EXCL`, `st=0`）＋初期 PC/CC/RPN（CM6 パンは GM 反転）をトラック先頭へ埋め込み、制御ファイル参照を解除して 1 ファイル完結化（`ΣST` 不変）。
+- **TUI（`rcm98/app.py`）**：`F8` → `3:GSD-EDIT` / `4:CM6-EDIT` から起動する 80×25 フルスクリーンエディタ（GSD 4 タブ / CM6 5 タブ）。Instrument Picker、File Browser（`ctrl_load`/`ctrl_save`）、`N`/`Space` 試聴、`W` 保存、`I` Init 初期化、`B` Bake-to-Track 確認、Undo/Redo 同期、`.rcp`/`.g36` 保存時の未保存制御ファイル同伴保存を統合。
+- **MCP 統合（`rcm98/controller.py`, `rcm98/mcp_server.py`）**：
+  - 新規ツール `ctrl_file_op`（`info`/`create`/`load`/`save`/`set_system`/`set_part`/`set_drum`/`set_timbre_name`/`bake`）を追加し、**全 24 ツール＋3 リソース** 構成へ拡張。
+- **検証**：`tests/check_ctrl_editor.py`（コーパス 6 GSD + 3 CM6 完全一致往復、`GRAD95.GSD` 救済、Init & DT1 チェックサム、タイムライン反映 & Undo、Bake & `.g36` 往復、MCP `ctrl_file_op`、`pyte` 80×25 PTY E2E）。

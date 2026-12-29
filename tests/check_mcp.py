@@ -218,7 +218,7 @@ def test_controller_full_suite():
             _must_ok(ctrl.theory_analyze("detect_key"), "corpus detect_key")
 
     ctrl.close()
-    print("[PASS] SessionController full 21-tool + 3-resource suite")
+    print("[PASS] SessionController full 24-tool + 3-resource suite")
 
 
 async def _stdio_roundtrip():
@@ -274,7 +274,7 @@ async def _stdio_roundtrip():
             summary = json.loads(rr.contents[0].text)
             assert summary["ok"] is True and summary["title"] == "STDIO_TEST"
 
-    print("[PASS] MCP stdio protocol roundtrip (21 tools + 3 resources)")
+    print("[PASS] MCP stdio protocol roundtrip (24 tools + 3 resources)")
 
 
 def main():

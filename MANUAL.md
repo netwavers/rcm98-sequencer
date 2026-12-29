@@ -54,12 +54,13 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
   ※ `RCM98_AI_CMD` と `GEMINI_API_KEY` の両方がある場合は `RCM98_AI_CMD` が優先されます。
 
 ### 音源出力の自動選択
-起動時は以下の優先順で出力先を開きます。
-1. `fluidsynth` と SoundFont が見つかる場合: FluidSynth を自動起動（GM 音源扱い）
-2. 既存の MIDI 出力ポートがある場合: そのポートに接続
-3. どちらもない場合: `null` 出力（再生画面や編集はそのまま利用可能）
+起動時はシンセプラグインホスト（`SynthManager`）により以下の優先順で出力先を開きます。
+1. 曲サイドカー（`<stem>.rcm98.json` の `synth` 設定）に保存されたプラグイン／プリセット
+2. 内蔵 FluidSynth プラグイン（既定 `FluidR3 GM`、`GeneralUser GS`、`TimGM6mb`、外部プラグインも利用可）
+3. 既存の MIDI 出力ポート
+4. どちらもない場合: `null` 出力（再生画面や編集はそのまま利用可能）
 
-起動後にトラック画面の `F7` で出力ポートを切り替えられます。
+起動後にトラック画面の `F9` でシンセプラグイン／プリセットを、`F7` で MIDI 出力ポート（`s` でシンセ選択にも移動可）を切り替えられます。
 
 ---
 
@@ -67,9 +68,14 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 
 アプリは大きく以下の画面・オーバーレイで構成されています。
 
-- **トラック画面（メイン）**: トラック一覧（CH、PLAY/MUTE/SOLO、メモ、データ量など）と曲全体の管理。
+- **トラック画面（メイン）**: MIDI トラック一覧＋`A1, A2...` Audio Track 統合表示と曲全体の管理。
 - **編集画面**: 上部にグラフィック領域（ピアノロール / リズムマップ / コントローラレーン）、下部に数値イベントリスト（NOTE / ST / GT / VEL / 情報）。
-- **ファイルマネージャ**: `L`（LOAD）/ `F6`（SAVE AS）で開くディレクトリブラウザ。
+- **ミキサー画面（`F` / `Tab`）**: 音声リターン型 3 バンド EQ ミキサー（トラック別 Dry＋独立 Reverb/Chorus、固定 `MASTER` 行、停止中 `FADER` / 再生中 `METER`）。
+- **Audio 編集画面（`A1..` 行で `Enter`）**: 10 ms ピーク波形ビュー＋クリップ数値編集・Audio→MIDI 変換。
+- **GSD / CM6 コントロールファイルエディタ（`F8` → `3` / `4`）**: `.gsd` / `.cm6` / `.mtd` の非破壊編集と Bake-to-Track（差分 DT1 SysEx 展開）。
+- **インストリストピッカー（`O`）**: `GM` / `MT-32` / `MT-32->GM` / `DRUM` 統一 128 音色検索・試聴・選択。
+- **シンセプラグインピッカー（`F9`）**: 音源プラグイン・プリセット切替。
+- **ファイルマネージャ**: `L`（LOAD）/ `F6`（SAVE AS）/ Audio 追加・GSD/CM6 読込保存で開くディレクトリブラウザ。
 - **HELP オーバーレイ**: `?` で開くキーリファレンス（上下 / PgUp / PgDn でスクロール）。
 - **AI プレビュー画面**: `Ctrl+E` の生成結果や読み込み JSON を確認・適用する画面。
 
@@ -101,11 +107,15 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 
 ## 4. トラック画面の操作
 
-### ナビゲーション・再生
+### ナビゲーション・再生・表示
 | キー | 機能 |
 | --- | --- |
-| `↑` / `↓` | トラック選択 |
-| `Enter` | 選択トラックの編集画面を開く |
+| `↑` / `↓` | トラック選択（MIDI トラック・Audio Track `A1..` を横断移動） |
+| `Enter` | 選択トラックの編集画面（MIDI 編集 / Audio 波形編集）を開く |
+| `F` / `Tab` | 音声リターン型ミキサー画面を開く |
+| `A` | Audio メニュー（`1:ADD-FILE` / `2:IMPORT-DIR` / `3:GLOBAL-OFF` / `4:LATENCY` / `5:FIT-BPM`） |
+| `V` / `[` / `]` | 小節別コードレーン表示 ON/OFF / 前後 4 小節スクロール |
+| `X` | A/B プレビュー切替（`Audio` / `MIDI` / `Both` / `Off`） |
 | `M` | 曲頭から再生（PLAY） |
 | `P` | 先頭小節から再生（POINT PLAY） |
 | `T` | 選択トラックの `MUTE` / `PLAY` 切替（再生中も即時反映） |
@@ -118,8 +128,18 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `K` | キートランスポーズ `KEY+`（`-63`〜`63`） |
 | `S` | ステップずらし `ST+`（`-480`〜`480`） |
 | `E` | トラックメモ編集（最大36文字） |
-| `O` | チャンネルのプログラムチェンジ上書き（空 / `c` で解除） |
+| `O` | インストリストピッカーを開く（`GM` / `MT-32` / `MT-32->GM` / `DRUM`）。`Enter`: 実 `PROGRAM` 書込、`Ctrl+O`: 一時 Override、`Del`/`c`: Override 解除、`Tab`（検索欄空時は `Space` も可）: 試聴、`[`/`]`: カテゴリジャンプ、文字入力: 絞り込み |
 | `B` | ピッチベンドレンジ手動上書き（`1`–`24`、空 / `a` で `AUTO`） |
+
+### Audio Track 行（`A1, A2...`）での操作
+| キー | 機能 |
+| --- | --- |
+| `T` / `Space` | `MUTE` / `SOLO` 切替（再生中も即時反映） |
+| `E` / `K` / `O` | トラック名 / Gain(dB) / Pan 編集 |
+| `S` | 先頭クリップのオフセット（ms）編集 |
+| `+` / `-` | Gain `±1.0 dB` |
+| `D` | Audio 操作メニュー（`d:DEL` / `c:CLIP` / `m:MIDI` / `f:FIT` / `g:AUTO` / `x:COMP` / `o:OFF` / `l:LAT`） |
+| `Enter` | Audio 編集・波形画面を開く |
 
 ### トラック一括操作（`D`）
 `D` を押すと以下のサブメニューが開きます。
@@ -132,6 +152,9 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `s` | 1つ下のトラックとスワップ |
 | `S` | 1つ上のトラックとスワップ |
 | `m` | コピー済みトラックを現在トラックにマージ |
+| `k` | `CLEANUP`（調号に基づくスケール外ノート除去・分割結合） |
+| `q` | `QUAL`（トラック品質レポート表示） |
+| `x` | `COMP`（2 テイクコンピング） |
 
 ### 曲設定 `CONF`（`H`）
 | キー | 機能 |
@@ -143,6 +166,7 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `5` | タイムベース（内部 TB480 固定） |
 | `6` | PlayBias（`-63`〜`63`） |
 | `7` | `AUTO-KEY`（Krumhansl-Schmuckler 法で調号を自動検出・設定） |
+| `8` | `SEC`（セクションマーカー: `1:SET` / `2:DEL` / `3:IMP-SUNO` / `4:CLR`） |
 
 ### ファイル・ポート・RCM テーブル
 | キー | 機能 |
@@ -150,7 +174,7 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `N` | 新規ソング作成（未保存確認あり） |
 | `L` | ファイルマネージャを開いて `LOAD`（未保存確認あり） |
 | `W` | クイック SMF 書き出し（`.mid`） |
-| `F6` | ファイルマネージャを開いて `SAVE AS`（既定 `.g36`、拡張子 `.g36`/`.mid`/`.rcp`/`.r36` で自動判別） |
+| `F6` | ファイルマネージャを開いて `SAVE AS`（既定 `.g36`、拡張子 `.g36`/`.rcp`/`.r36`/`.mid`/`.wav`/`.mp3`/`.flac`/`.ogg` で自動判別） |
 | `F7` | MIDI 出力ポート切替（`0` で `null`、`1`〜 で検出ポート、`s` でシンセプラグイン選択） |
 | `F8` | RCM 固有テーブル編集 |
 | `F9` | シンセプラグイン／プリセット選択（`FluidR3 GM`, `GeneralUser GS`, `TimGM6mb`, 外部プラグイン） |
@@ -189,7 +213,8 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `↑` / `↓` | 項目選択 |
 | `PgUp` / `PgDn` / `Home` / `End` | ページ移動 / 先頭・末尾へ |
 | `Backspace` | 親ディレクトリへ移動 |
-| `F` | フィルタ切替（`MIDI/RCP` ⇄ `ALL FILES`） |
+| `F` | フィルタ切替（モードに応じて `MIDI/RCP` / `AUDIO` / `GSD/CM6` ⇄ `ALL FILES`） |
+| `I` | フォルダ一括インポート（Audio ステムフォルダ選択モード時） |
 | `H` | ホームディレクトリ（`~`）へ移動 |
 | `Esc` | キャンセル |
 
@@ -223,6 +248,7 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `R` | リズムマップ表示 ON/OFF（ピアノロールと切替） |
 | `V` | コントローラレーン表示を巡回（VEL / PITCH / CC / OFF） |
 | `Z` | ワイドビュー ON/OFF（グラフィック領域を最大高さに拡大） |
+| `O` | インストリストピッカーを開く（カーソル位置の `PROGRAM` 編集、または直後に `PROGRAM` 挿入） |
 | `M` / `P` | 曲頭から再生 / 現在小節から再生 |
 | `N` | 現在カーソルのノートを試聴（`KEY+` 反映） |
 | `Esc` | 入力バッファ取消 → 選択解除 → トラック画面へ戻る |
@@ -293,6 +319,7 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `p` | コピー済み小節を現在小節へペースト |
 | `s` | `SameMeas`（指定小節番号の繰り返し参照）を設定 |
 | `x` | `SameMeas` を実イベントへ展開 |
+| `k` | `MARK`（現在小節にセクションマーカーを設定） |
 
 ### 一括変換 `XFORM`（`T`）
 選択範囲がある場合は選択範囲、ない場合は現在小節全体を対象に変換します（Undo 対応）。
@@ -304,6 +331,10 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `r` | ベロシティランプ（例: `40-110`） |
 | `g` | ゲートタイム率 `%`（`1`〜`400`） |
 | `q` | クオンタイズ（グリッド tick 指定） |
+| `s` | `SCL-RM`（現在調号のスケール外ノートを削除） |
+| `a` | `SCL-SN`（現在調号のスケール内へスナップ） |
+| `m` | `MRG`（分割ノートの結合） |
+| `l` | `MIN`（最小ゲート長の下限適用） |
 
 ---
 
@@ -327,10 +358,35 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 
 ---
 
-## 8. コントローラレーン＆ワイドビュー
+## 8. コントローラレーン・ワイドビュー・ミキサー・Audio 編集
 
+### コントローラレーン＆ワイドビュー
 - **`V` キー**: トラックに含まれるコントローラ種別（`VEL` / `PITCH` / 各 `CC`）のグラフ表示を順に切り替えます。末尾の次は `OFF`（ピアノロール）に戻ります。
 - **`Z` キー**: ワイドビュー ON/OFF。グラフィック領域を画面いっぱいに広げ、イベントリストはカーソル行のみを表示します。
+
+### ミキサー画面（トラック画面で `F` / `Tab`）
+| キー | 機能 |
+| --- | --- |
+| `↑` / `↓` / `PgUp` / `PgDn` | チャンネル選択（MIDI / Audio / 固定 `MASTER`）・ページ移動（`Ctrl+N`/`Ctrl+B` も可） |
+| `←` / `→` | フィールド移動（`VOL` / `PAN` / `LOW` / `MID` / `HI` / `REV` / `CHO`） |
+| `+` / `-` / `<` / `>` | 小ステップ / 大ステップ調整（再生中も即時反映） |
+| `0`–`9` / `.` / `L` / `R` / `C` / `Enter` | 数値直接入力（`PAN` は `L25` / `R50` / `C` / `-1..1` 対応） |
+| `T` / `Space` | `MUTE` / `SOLO` 切替 |
+| `r` / `R` | 選択パラメータ / チャンネル全体をデフォルトへリセット |
+| `M` / `P` | 曲頭から再生 / 現在小節から再生 |
+| `Esc` / `Tab` | トラック画面へ戻る |
+
+### Audio 編集画面（`A1..` 行で `Enter`）
+| キー | 機能 |
+| --- | --- |
+| `←` / `→` / `↑` / `↓` | フィールド移動（`MEAS`/`TICK`/`OFFms`/`IN`/`OUT`/`GAIN`/`FI`/`FO`）・クリップ移動 |
+| `+` / `-` / `<` / `>` / `Enter` | 小ステップ / 大ステップ調整 / 直接入力 |
+| `N` / `A` / `X`（`Del`/`BS`） | 試聴（最大4秒）/ クリップ追加 / クリップ削除 |
+| `C` | Audio→MIDI 変換（`1:AUTO` / `2:BASIC-PITCH` / `3:MONO(YIN)` / `4:DRUMS` / `5:IMP-MID`） |
+| `G` | 区間ゲインオートメーション（`1:ADD-REG` / `2:SUNO-BOOST` / `3:SUNO-DUCK` / `4:CLR`） |
+| `T` / `Space` | `MUTE` / `SOLO` 切替 |
+| `[` / `]` / `PgUp` / `PgDn` / `Z` | 波形ズーム（1/2/4/8/16 小節）/ スクロール / ワイドビュー |
+| `Tab` / `Shift+Tab` / `Esc` | 前後の Audio Track / トラック画面へ戻る |
 
 ---
 
@@ -339,7 +395,7 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 - **ベンドレンジの自動決定優先順位**:
   1. トラック画面 `B` の手動上書き値（`1`–`24`）
   2. トラック内 RPN（Pitch Bend Sensitivity）
-  3. GSD パート設定 / GS SysEx（`40 2x 10`）のベンド値
+  3. CM6 パッチバンク（MT-32 曲、既定 `±12`） / GSD パート設定（`+0x42`）・GS SysEx（`40 2x 10`）のベンド値
   4. フォーマット既定値（CM6 未添付の `.rcp`/`.g36` は `±12`、素の `.mid` は `±2`）
 - **GS Reset 後の維持**: 曲途中に GM/GS/XG Reset SysEx が流れても、有効なベンドレンジを自動で再送して意図した `±12` 等を維持します。
 - **ヘッダ表示**: 現在のマップ状態（`GM-MAP` / `GS-MAP`）と `BEND±N` が表示されます。`G` キーでマップ変換を ON/OFF できます。
@@ -376,7 +432,7 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 
 ---
 
-## 11. 環境変数一覧（AI バックエンド設定）
+## 11. 環境変数一覧
 
 | 環境変数 | 既定値 | 説明 |
 | --- | --- | --- |
@@ -388,6 +444,12 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 | `RCM98_GEMINI_MODEL` | `gemini-helium` | Gemini API 使用時のモデル名 |
 | `RCM98_GEMINI_TIMEOUT` | `180` | Gemini API のタイムアウト秒数 |
 | `RCM98_GEMINI_THINKING` | `low` | Gemini API の `thinking_level` |
+| `RCM98_SOUNDFONT` | （自動検索） | FluidSynth プラグイン／レンダーで優先使用する SoundFont（`.sf2`）パス |
+| `RCM98_PLUGIN_DIRS` | （未設定） | 外部シンセプラグイン検索ディレクトリの追加指定 |
+| `RCM98_BASIC_PITCH` | （自動検索） | `basic-pitch` 実行ファイルの明示指定 |
+| `RCM98_A2M_CMD` | （未設定） | 外部 Audio→MIDI 変換 CLI コマンドフック |
+| `RCM98_IPC_SOCKET` | （未設定） | MCP Mode B 接続時の Unix ソケットパス（既定 `/tmp/rcm98.sock`） |
+| `RCM98_MCP_AUDIO` | `auto` | MCP Mode A の音声バックエンド（`auto`/`fluidsynth`/`midi`/`null`） |
 
 ---
 
@@ -403,7 +465,7 @@ RCM98_AI_CMD=".venv/bin/python scripts/ai_agy.py" .venv/bin/python main.py path/
 
 ## 13. MCP サーバー（エージェントからのフルコントロール）
 
-MCP（Model Context Protocol）経由で、外部 AI エージェントから **曲の作成・読込・保存・トラック設定・音符/特殊イベント編集・リズムマップ・RCM テーブル・理論解析・再生試聴** まで全 20 ツール＋3 リソースを操作できます。
+MCP（Model Context Protocol）経由で、外部 AI エージェントから **曲の作成・読込・保存・トラック設定・音符/特殊イベント編集・リズムマップ・RCM テーブル・GSD/CM6 編集＆Bake-to-Track・ミキサー・Audio Track・理論解析・再生試聴** まで全 24 ツール＋3 リソースを操作できます。
 
 ### 2 つの動作モード
 
@@ -439,13 +501,12 @@ MCP（Model Context Protocol）経由で、外部 AI エージェントから **
 ```
 Mode B（TUI ライブ連携）で使う場合は `args` に `"--ipc", "/tmp/rcm98.sock"` を追加するか、環境変数 `RCM98_IPC_SOCKET` を指定します。
 
-### 公開ツール一覧（21 ツール）
-- **ソング・履歴**: `song_new`, `song_load`, `song_save`（既定 `overwrite=false`）, `song_info`（`sections` 含む）, `song_config`（セクションマーカー `section_op`: `list`/`set`/`remove`/`clear`/`import_suno`、一括 `sections`）, `song_history`（`undo`/`redo`）
-- **トラック**: `track_config`, `track_op`（`copy`/`paste`/`clear`/`swap`/`merge`/`compare_takes`/`comp_takes`）
-- **小節・一括書込**: `measure_read`（`compact`/`beats`/`events`）, `measure_write_notes`（制御保持 & ΣST不変）, `measure_op`
-- **イベント・変換**: `event_insert`, `event_edit`, `event_delete`, `transform`（生 `st`/`gt` および `quantize` グリッドは **TB480** 基準: 四分=480, 十六分=120。`scale_remove` / `scale_snap` / `merge_splits` / `min_duration` / `cleanup` も利用可能。拍ベース `measure_write_notes` は不変）
-- **リズム・テーブル**: `rhythm_matrix`（`read`/`edit`/`add_note`）, `rcm_table`（`rhythm_assign`/`user_sysex`）
-- **再生・書き出し・理論**: `player_transport`（`ab_preview` 含む）, `player_config`（`synth_plugin`/`synth_preset`/`list_synths`/`save_to_song` 含む）, `audio_track_op`（`fit_tempo`, 区間ゲインオートメーション `gain_auto_list`/`gain_auto_add`/`gain_auto_clear`/`suno_rhythm_patch`, 2テイク `compare_takes`/`comp_takes` 含む）, `audio_render`（`.wav`/`.mp3`/`.flac`/`.ogg`、`normalize`、`stems` ステム書き出し、`synth_plugin`/`synth_preset` 指定）, `theory_analyze`（`detect_key`/`controller_lane`/`quality`/`chords`: 小節内2分割 `split_bars="auto"|"none"|"half"`、分数/オンコード `include_slash=True` 既定）
+### 公開ツール一覧（24 ツール）
+- **ソング・履歴（6）**: `song_new`, `song_load`, `song_save`（既定 `overwrite=false`）, `song_info`（`sections` 含む）, `song_config`（セクションマーカー `section_op`: `list`/`set`/`remove`/`clear`/`import_suno`、一括 `sections`）, `song_history`（`undo`/`redo`）
+- **トラック・小節（5）**: `track_config`, `track_op`（`copy`/`paste`/`clear`/`swap`/`merge`/`compare_takes`/`comp_takes`）, `measure_read`（`compact`/`beats`/`events`）, `measure_write_notes`（制御保持 & ΣST不変）, `measure_op`
+- **イベント・変換（4）**: `event_insert`, `event_edit`, `event_delete`, `transform`（生 `st`/`gt` および `quantize` グリッドは **TB480** 基準: 四分=480, 十六分=120。`scale_remove` / `scale_snap` / `merge_splits` / `min_duration` / `cleanup` も利用可能。拍ベース `measure_write_notes` は不変）
+- **リズム・テーブル・制御ファイル（3）**: `rhythm_matrix`（`read`/`edit`/`add_note`）, `rcm_table`（`rhythm_assign`/`user_sysex`）, `ctrl_file_op`（`info`/`create`/`load`/`save`/`set_system`/`set_part`/`set_drum`/`set_timbre_name`/`bake`）
+- **再生・解析・オーディオ・ミキサー（6）**: `player_transport`（`ab_preview` 含む）, `player_config`（`synth_plugin`/`synth_preset`/`list_synths`/`save_to_song` 含む）, `theory_analyze`（`detect_key`/`controller_lane`/`quality`/`chords`: 小節内2分割 `split_bars="auto"|"none"|"half"`、分数/オンコード `include_slash=True` 既定）, `audio_track_op`（`fit_tempo`, 区間ゲインオートメーション `gain_auto_list`/`gain_auto_add`/`gain_auto_clear`/`suno_rhythm_patch`, 2テイク `compare_takes`/`comp_takes` 含む）, `audio_render`（`.wav`/`.mp3`/`.flac`/`.ogg`、`normalize`、`stems` ステム書き出し、`synth_plugin`/`synth_preset` 指定）, `mixer_op`（`list`/`set`/`batch_set`/`reset`、GAIN/PAN/3バンド EQ/REV/CHO、サイドカー永続化・Undo 対応）
 
 ### 公開リソース（3）
 - `rcm98://song/summary`

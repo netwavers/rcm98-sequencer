@@ -11,7 +11,7 @@
     } catch {}
   </script>
   <title>rcm98-sequencer — レコンポーザ/98 風 TUI MIDI &amp; Audio シーケンサー</title>
-  <meta name="description" content="PC-9801 カモンミュージック「レコンポーザ/98」の ST/GT 数値入力式操作感を現代の Linux ターミナル（80×25）で再現。音声リターン型 3バンド EQ ミキサー、Audio Track、ローカル Audio→MIDI、23ツール MCP サーバーを搭載。">
+  <meta name="description" content="PC-9801 カモンミュージック「レコンポーザ/98」の ST/GT 数値入力式操作感を現代の Linux ターミナル（80×25）で再現。音声リターン型 3バンド EQ ミキサー、Audio Track、GSD/CM6 エディタ、ローカル Audio→MIDI、24ツール MCP サーバーを搭載。">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -64,7 +64,7 @@
             <li>80×25 TUI</li>
             <li>TB480 内部解像度</li>
             <li>RT == Offline 3-Band EQ</li>
-            <li>23 MCP Tools + IPC</li>
+            <li>24 MCP Tools + IPC</li>
             <li>GPL-3.0</li>
           </ul>
           <div class="cta-row">
@@ -273,7 +273,7 @@
 
           <article class="card">
             <h3>RCP / R36 / G36 / SMF &amp; GSD / CM6</h3>
-            <p>内部解像度 TB480 で <code>.g36</code> を無劣化保存。<code>.gsd</code> / <code>.cm6</code> バルクダンプを無視する FluidSynth 向けにも、音色・音量・パン・リバーブ・コーラス・バンク・ベンドレンジを自動抽出して送出します。</p>
+            <p>内部解像度 TB480 で <code>.g36</code> を無劣化保存。<code>F8</code>→<code>3</code>/<code>4</code> で非破壊 GSD / CM6 エディタを開き、編集結果は FluidSynth へ即時反映。差分 DT1 SysEx ＋ PC/CC へ展開する Bake-to-Track（<code>B</code>）にも対応します。</p>
           </article>
 
           <article class="card">
@@ -292,8 +292,8 @@
           </article>
 
           <article class="card">
-            <h3>AI アシスト &amp; 23ツール MCP / IPC</h3>
-            <p><code>Ctrl+E</code> で伴奏生成・リハーモナイズを実行可能。公式 Python MCP SDK 2.x の stdio サーバー（23ツール＋3リソース）と Unix ソケット IPC（<code>--ipc</code>）でヘッドレス・TUI ライブ連携の両方に対応します。</p>
+            <h3>AI アシスト &amp; 24ツール MCP / IPC</h3>
+            <p><code>Ctrl+E</code> で伴奏生成・リハーモナイズを実行可能。公式 Python MCP SDK 2.x の stdio サーバー（24ツール＋3リソース）と Unix ソケット IPC（<code>--ipc</code>）でヘッドレス・TUI ライブ連携の両方に対応します。</p>
           </article>
         </div>
       </div>
@@ -338,9 +338,9 @@
         </dialog>
 
         <ul class="layer-list">
-          <li><strong>Core Layer</strong>：<code>model.py</code> / <code>mixer.py</code> / <code>_mixer_dsp.c</code> / <code>format_rcp*.py</code> / <code>format_smf*.py</code> / <code>theory.py</code></li>
+          <li><strong>Core Layer</strong>：<code>model.py</code> / <code>mixer.py</code> / <code>_mixer_dsp.c</code> / <code>format_rcp*.py</code> / <code>format_ctrl.py</code> / <code>format_smf*.py</code> / <code>theory.py</code></li>
           <li><strong>Synthesis &amp; Audio Layer</strong>：<code>synth_plugin.py</code> / <code>plugins/fluidsynth</code> / <code>audio_engine.py</code> / <code>render.py</code> / <code>audio_to_midi.py</code></li>
-          <li><strong>Controller &amp; Automation Layer</strong>：<code>controller.py</code> / <code>mcp_server.py</code>（23 tools + 3 resources）/ <code>ipc.py</code></li>
+          <li><strong>Controller &amp; Automation Layer</strong>：<code>controller.py</code> / <code>mcp_server.py</code>（24 tools + 3 resources）/ <code>ipc.py</code></li>
           <li><strong>TUI Layer</strong>：<code>app.py</code>（80×25・<code>wcwidth</code> 日本語幅安全描画・カラー／モノクロ両対応）</li>
         </ul>
       </div>
@@ -410,7 +410,7 @@ python3 -m venv .venv
       <div class="container">
         <div class="section-head">
           <h2>キーリファレンス &amp; MCP ツール</h2>
-          <p>よく使うキーボード操作の検索と、外部 AI エージェント向けの 23 ツール一覧です。</p>
+          <p>よく使うキーボード操作の検索と、外部 AI エージェント向けの 24 ツール一覧です。</p>
         </div>
 
         <div class="filter-bar">
@@ -450,12 +450,13 @@ python3 -m venv .venv
               <tr data-cat="トラック"><th scope="row"><kbd>T</kbd> / <kbd>Space</kbd></th><td>トラック</td><td>MUTE / SOLO トグル（再生中も即時反映）</td></tr>
               <tr data-cat="トラック"><th scope="row"><kbd>F6</kbd> / <kbd>L</kbd></th><td>トラック</td><td>SAVE AS（<code>.g36/.mid/.wav/.mp3/.flac/.ogg</code>） / LOAD</td></tr>
               <tr data-cat="トラック"><th scope="row"><kbd>F7</kbd> / <kbd>F9</kbd></th><td>トラック</td><td>MIDI 出力ポート切替 / シンセプラグイン選択</td></tr>
+              <tr data-cat="トラック"><th scope="row"><kbd>F8</kbd></th><td>トラック</td><td>RCM テーブル / GSD・CM6 コントロールファイルエディタ（<code>3</code>/<code>4</code>）</td></tr>
               <tr data-cat="トラック"><th scope="row"><kbd>H</kbd> / <kbd>A</kbd></th><td>トラック</td><td>曲設定 CONF（小数テンポ・AUTO-KEY） / Audio Track 編集</td></tr>
               <tr data-cat="編集"><th scope="row"><kbd>Enter</kbd> / <kbd>Space</kbd> / <kbd>.</kbd></th><td>編集</td><td>ノート挿入 / 和音（ST=0） / 休符</td></tr>
               <tr data-cat="編集"><th scope="row"><kbd>I</kbd> / <kbd>/</kbd> / <kbd>N</kbd></th><td>編集</td><td>特殊イベント挿入 / 音符長プリセット / 単音試聴</td></tr>
               <tr data-cat="編集"><th scope="row"><kbd>R</kbd> / <kbd>V</kbd> / <kbd>Z</kbd></th><td>編集</td><td>リズムマップ / コントローラレーン / ワイドビュー</td></tr>
               <tr data-cat="編集"><th scope="row"><kbd>:</kbd> / <kbd>T</kbd> / <kbd>J</kbd></th><td>編集</td><td>小節操作 / 一括変換（Transpose・Quantize等） / 小節ジャンプ</td></tr>
-              <tr data-cat="ミキサー"><th scope="row"><kbd>←</kbd> / <kbd>→</kbd></th><td>ミキサー</td><td>フィールド移動（GAIN / PAN / LO / MD / HI / REV / CHO）</td></tr>
+              <tr data-cat="ミキサー"><th scope="row"><kbd>←</kbd> / <kbd>→</kbd></th><td>ミキサー</td><td>フィールド移動（VOL / PAN / LOW / MID / HI / REV / CHO）</td></tr>
               <tr data-cat="ミキサー"><th scope="row"><kbd>+</kbd> / <kbd>-</kbd>・<kbd>&lt;</kbd> / <kbd>&gt;</kbd></th><td>ミキサー</td><td>微調整 / 大ステップ調整（数値直入力・Enter も可）</td></tr>
               <tr data-cat="ミキサー"><th scope="row"><kbd>T</kbd> / <kbd>Space</kbd></th><td>ミキサー</td><td>MUTE / SOLO トグル</td></tr>
               <tr data-cat="ミキサー"><th scope="row"><kbd>r</kbd> / <kbd>R</kbd></th><td>ミキサー</td><td>選択パラメータ / トラック全体をデフォルトへリセット</td></tr>
@@ -464,7 +465,7 @@ python3 -m venv .venv
           </table>
         </div>
 
-        <h3 class="sub-heading">MCP ツール一覧（23 Tools + 3 Resources）</h3>
+        <h3 class="sub-heading">MCP ツール一覧（24 Tools + 3 Resources）</h3>
         <div tabindex="0" role="region" aria-labelledby="mcp-caption" class="table-wrapper">
           <table class="data-table mcp-table">
             <caption id="mcp-caption">rcm98-mcp 公開ツール一覧（Mode A: ヘッドレス / Mode B: IPC ライブ連携）</caption>
@@ -481,7 +482,8 @@ python3 -m venv .venv
               <tr><th scope="row">イベント・変換</th><td><code>event_insert</code>, <code>event_edit</code>, <code>event_delete</code>, <code>transform</code>, <code>rhythm_matrix</code>, <code>rcm_table</code></td><td>ST/GT 編集、クオンタイズ・トランスポーズ、ドラム行列、RCM テーブル</td></tr>
               <tr><th scope="row">再生・解析</th><td><code>player_transport</code>, <code>player_config</code>, <code>theory_analyze</code></td><td>再生制御、音源/GM-MAP/ベンド設定、調性・コード解析</td></tr>
               <tr><th scope="row">オーディオ・出力</th><td><code>audio_track_op</code>, <code>audio_render</code></td><td>ステム管理・Audio→MIDI 変換、WAV/MP3/FLAC/OGG 書出</td></tr>
-              <tr><th scope="row">ミキサー</th><td><code>mixer_op</code></td><td>GAIN/PAN/3バンド EQ/REV/CHO（list / set / batch_set / reset）</td></tr>
+              <tr><th scope="row">ミキサー</th><td><code>mixer_op</code></td><td>VOL/PAN/3バンド EQ/REV/CHO（list / set / batch_set / reset）</td></tr>
+              <tr><th scope="row">制御ファイル</th><td><code>ctrl_file_op</code></td><td>GSD/CM6 非破壊編集・保存・Bake-to-Track（差分 DT1 SysEx 展開）</td></tr>
             </tbody>
           </table>
         </div>

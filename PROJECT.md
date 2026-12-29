@@ -50,10 +50,10 @@
 - Phase 3b：リズムマップ編集を実装・検証済み（2026-12-09、設計は DESIGN.md §14）。
   自動チェックは tests/check_phase3b.py。
 
-## 未決
-- 実装言語（Rust本実装か、Python試作先行か）
-- 対象フォーマット（読み：RCP＋SMF／書き：SMFのみかRCPもか）
-- 再生音源の既定（FluidSynth内蔵か、外部MIDI機器前提か）
+## 決定済み（旧未決事項）
+- 実装言語：Python（`curses` + `mido` + `numpy` + `sounddevice` + C 高速化 EQ カーネル `_mixer_dsp.c`）で本実装を継続。
+- 対象フォーマット：読込・書出とも `.rcp`/`.r36`/`.g36`/`.mid` に対応（既定・無劣化保存は `.g36` TB480）。制御ファイル `.gsd`/`.cm6`/`.mtd` の非破壊編集・保存および差分 DT1 SysEx への Bake-to-Track に対応。
+- 再生音源の既定：シンセプラグイン機構（`FluidSynth` / `FluidR3 GM` を既定、`GeneralUser GS` / `TimGM6mb` / 外部プラグインへライブ切替可、次点で既存 MIDI ポート / `null`）。
 - Phase 4：コントローラレーン（Vキー巡回、VEL/PITCH/CC のグラフ表示）と
   リスト表示改善（CC名・ベンド半音換算・RPN意味表示）を実装・検証済み
   （2026-12-09、設計は DESIGN.md §15）。自動チェックは tests/check_lane.py。
@@ -113,3 +113,22 @@
   トラック別ステム出力）、TUI `F6` Save As 非同期書き出し、MCP `audio_render`
   ツールを実装・検証済み（2026-12-27、DESIGN.md §25）。自動チェックは
   tests/check_render.py。
+- Audio Track サポート（Phase A1〜A4）：サイドカー永続化（`<stem>.rcm98.json`）、
+  リアルタイム再生エンジン（`rcm98/audio_engine.py`）、80×25 波形＆クリップ編集画面、
+  ローカル Audio→MIDI 変換（`basic-pitch` ONNX / YIN 単音 / 3 帯域ドラム検出 / `.mid`
+  インポート）、MCP `audio_track_op` を実装・検証済み（2026-12-27、DESIGN.md §26）。
+  自動チェックは tests/check_audio_track.py・tests/check_audio_engine.py・
+  tests/check_audio_tui.py・tests/check_audio_to_midi.py。
+- シンセプラグイン＆音声リターン型 3 バンド EQ ミキサー：TB480 内部解像度・小数テンポ対応、
+  プラグインホスト（`rcm98/synth_plugin.py`, `plugins/fluidsynth`）、トラック別 Dry＋独立
+  Reverb/Chorus 分離取得・3 バンド DF2T EQ（`rcm98/_mixer_dsp.c`, `rcm98/mixer.py`）、
+  RT == Offline レンダリング、統一 Instrument Picker（GM/MT-32/MT-32→GM/DRUM）、
+  GSD/CM6 パートパラメータ再生反映、MCP `mixer_op` を実装・検証済み（2026-12-28、
+  DESIGN.md §27）。自動チェックは tests/check_synth_plugin.py・tests/check_mixer.py・
+  tests/check_tb480.py・tests/check_float_tempo.py。
+- GSD / CM6 コントロールファイルエディタ & Bake-to-Track（`rcm98/format_ctrl.py`）：
+  `GRAD95.GSD`（2670B）救済、非破壊バイトオーバーレイ編集・Init テンプレート・保存、
+  `F8`→`3:GSD-EDIT`/`4:CM6-EDIT`（GSD 4 タブ / CM6 5 タブ）、Instrument Picker・
+  File Browser・Undo/Redo 統合、差分 Roland DT1 SysEx ＋ PC/CC/RPN をトラック先頭へ
+  埋め込む Bake-to-Track、MCP `ctrl_file_op`（全 24 ツール＋3 リソース）を実装・検証済み
+  （2026-12-29、DESIGN.md §28）。自動チェックは tests/check_ctrl_editor.py・tests/check_mcp.py。

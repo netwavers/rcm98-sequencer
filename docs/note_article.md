@@ -2,6 +2,8 @@
 
 ![RCM98 × Kurele-chan Session](note_header.png)
 
+> **注記**: 本記事は初期 MCP 実装（20 ツール）時点の記録です。最新の 24 ツール仕様（Audio Track、音声リターン型 3 バンド EQ ミキサー、シンセプラグイン、GSD/CM6 エディタ & Bake-to-Track を含む）は [README.md](../README.md) と [MANUAL.md](../MANUAL.md) を参照してください。
+
 ## 1. 動機：なぜ現代の Linux ターミナルに RCM98 を作ったのか
 
 現代の DAW はピアノロール＋マウス操作が主流ですが、かつて PC-9801 で広く使われたカモンミュージック **「レコンポーザ/98（RCM-PC98）」** の **ST/GT 数値入力式** には、今でも色褪せない強みがあります。
